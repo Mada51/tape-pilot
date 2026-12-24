@@ -85,11 +85,37 @@ def is_success_return_code(return_code: Any) -> bool:
     return raw == "0"
 
 
-def parse_padded_int(value: Any, *, default: int = 0, absolute: bool = False) -> int:
-    """Parse Kiwoom signed/zero-padded/comma-formatted integer strings safely."""
+def normalize_kiwoom_numeric_str(value: Any) -> str:
+    """Normalize Kiwoom numeric strings including repeated leading signs ('--16' -> '-16', '++16' -> '+16').
+
+    Real Kiwoom TRs such as `ka90008` (`prm_netprps_amt_irds: "--16"`, `prm_netprps_qty_irds: "--84"`)
+    can emit duplicate leading sign characters. Collapsing repeated signs prevents `ValueError` and
+    ensures double-minus values remain negative rather than flipping sign.
+    """
     if value is None or isinstance(value, bool):
-        return default
+        return ""
     raw = str(value).strip().replace(",", "")
+    if not raw:
+        return ""
+    idx = 0
+    length = len(raw)
+    sign_chars: list[str] = []
+    while idx < length and raw[idx] in "+- \t":
+        if raw[idx] in "+-":
+            sign_chars.append(raw[idx])
+        idx += 1
+    body = raw[idx:].strip()
+    if not body:
+        return ""
+    if not sign_chars:
+        return body
+    prefix = "-" if "-" in sign_chars else "+"
+    return f"{prefix}{body}"
+
+
+def parse_padded_int(value: Any, *, default: int = 0, absolute: bool = False) -> int:
+    """Parse Kiwoom signed/double-signed/zero-padded/comma-formatted integer strings safely."""
+    raw = normalize_kiwoom_numeric_str(value)
     if not raw:
         return default
     try:
@@ -109,7 +135,7 @@ def parse_million_krw(value: Any, *, default: int = 0) -> int:
 
 
 def parse_signed_million_krw(value: Any, *, default: int = 0) -> int:
-    """Convert a signed Kiwoom million-KRW (백만원) value (e.g. program net buy) to signed KRW."""
+    """Convert a signed Kiwoom million-KRW (백만원) value (e.g. ka90008/ka90004 program net buy) to signed KRW."""
     millions = parse_padded_int(value, default=default, absolute=False)
     return millions * KIWOOM_MILLION_KRW_UNIT
 
@@ -120,10 +146,8 @@ def parse_padded_float(
     default: float | None = None,
     absolute: bool = False,
 ) -> float | None:
-    """Parse Kiwoom signed/zero-padded/comma-formatted float strings safely."""
-    if value is None or isinstance(value, bool):
-        return default
-    raw = str(value).strip().replace(",", "")
+    """Parse Kiwoom signed/double-signed/zero-padded/comma-formatted float strings safely."""
+    raw = normalize_kiwoom_numeric_str(value)
     if not raw:
         return default
     try:
@@ -141,14 +165,11 @@ def parse_signed_price(value: Any, *, default: int = 0) -> int:
 def parse_signed_volume_with_side(value: Any) -> tuple[TradeDirection, int]:
     """Extract aggressor side (+/-) from Kiwoom 0B volume (FID 15) and return abs quantity.
 
-    - Leading '+' -> TradeDirection.BUY
-    - Leading '-' -> TradeDirection.SELL
-    - Unsigned    -> TradeDirection.UNKNOWN
+    - Leading '+' (or '++') -> TradeDirection.BUY
+    - Leading '-' (or '--') -> TradeDirection.SELL
+    - Unsigned              -> TradeDirection.UNKNOWN
     """
-    if value is None or isinstance(value, bool):
-        return TradeDirection.UNKNOWN, 0
-
-    raw = str(value).strip().replace(",", "")
+    raw = normalize_kiwoom_numeric_str(value)
     if not raw:
         return TradeDirection.UNKNOWN, 0
 

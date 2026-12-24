@@ -30,10 +30,11 @@ class ReplayConditionSimulator:
 
     @classmethod
     def from_jsonl(cls, path: Path | str, *, speed: float = 0.0) -> ReplayConditionSimulator:
-        """Load scripted condition events from a JSONL file."""
-        file_path = Path(path)
+        """Load scripted condition events from a `.jsonl` or `.jsonl.gz` file."""
+        from tape_pilot.market_data.recorder import open_jsonl_text
+
         loaded: list[ConditionEvent] = []
-        with file_path.open("r", encoding="utf-8") as fp:
+        with open_jsonl_text(path) as fp:
             for line in fp:
                 stripped = line.strip()
                 if not stripped:
