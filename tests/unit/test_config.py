@@ -95,7 +95,7 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.presets[PersonalityPreset.CONSERVATIVE].min_confidence == pytest.approx(0.80)
 
     assert strategy.llm.thinking_level.value == "low"
-    assert strategy.llm.timeout_seconds == pytest.approx(3.0)
+    assert strategy.llm.timeout_seconds == pytest.approx(5.0)
     assert strategy.active_trigger_preset.entry_cooldown_seconds == 20
     assert strategy.triggers.for_preset(PersonalityPreset.NEUTRAL).entry_cooldown_seconds == 30
 
@@ -118,6 +118,37 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.risk.trailing_stop_pct == pytest.approx(0.5)
 
 
+def test_env_file_ignores_extra_third_party_keys_and_defaults_timeout_to_5s(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "BOT_MODE=paper",
+                "GEMINI_API_KEY=dummy-gemini-key",
+                "OPENAI_API_KEY=sk-dummy-openai-backup",
+                "ANTHROPIC_API_KEY=sk-ant-dummy-claude-backup",
+                "DEEPSEEK_API_KEY=sk-dummy-deepseek",
+                "UNRELATED_TOOL_TOKEN=extra-ignored-value",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    settings = AppSettings(_env_file=env_file)
+    assert settings.bot_mode == BotMode.PAPER
+    assert settings.llm_timeout_seconds == pytest.approx(5.0)
+    assert settings.openai_api_key.get_secret_value() == "sk-dummy-openai-backup"
+    assert "sk-dummy-openai-backup" not in str(settings)
+    assert "sk-ant-dummy-claude-backup" not in str(settings)
+
+
+def test_llm_config_accepts_timeout_sec_alias() -> None:
+    from tape_pilot.config import LLMConfig
+
+    cfg = LLMConfig.model_validate({"timeout_sec": 6.5})
+    assert cfg.timeout_seconds == pytest.approx(6.5)
+
+
 def test_env_example_contains_no_real_secrets_and_matches_fields() -> None:
     env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
     defined_vars = {
@@ -127,3 +158,5 @@ def test_env_example_contains_no_real_secrets_and_matches_fields() -> None:
     }
     model_fields = set(AppSettings.model_fields.keys())
     assert model_fields == defined_vars
+    assert "# ANTHROPIC_API_KEY=" in env_example
+    assert "LLM_TIMEOUT_SECONDS=5.0" in env_example

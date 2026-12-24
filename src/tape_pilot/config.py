@@ -7,7 +7,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tape_pilot.models.decision import PersonalityPreset
@@ -167,7 +167,12 @@ class LLMConfig(BaseModel):
 
     thinking_level: ThinkingLevelSetting = ThinkingLevelSetting.LOW
     review_thinking_level: ThinkingLevelSetting = ThinkingLevelSetting.MEDIUM
-    timeout_seconds: float = Field(default=3.0, gt=0.0, le=30.0)
+    timeout_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        le=30.0,
+        validation_alias=AliasChoices("timeout_seconds", "timeout_sec"),
+    )
     max_concurrent_calls: int = Field(default=3, ge=1, le=20)
     temperature: float = Field(default=0.1, ge=0.0, le=2.0)
 
@@ -402,7 +407,7 @@ class AppSettings(BaseSettings):
     llm_provider: LLMProviderType = LLMProviderType.GEMINI
     llm_model: str = "gemini-helium"
     llm_review_model: str = "gemini-4-neon"
-    llm_timeout_seconds: float = Field(default=3.0, gt=0.0)
+    llm_timeout_seconds: float = Field(default=5.0, gt=0.0)
     llm_max_concurrent_calls: int = Field(default=3, ge=1)
     gemini_api_key: SecretStr = SecretStr("")
     openai_api_key: SecretStr = SecretStr("")

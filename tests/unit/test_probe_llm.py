@@ -48,9 +48,14 @@ async def test_probe_llm_lists_models_and_validates_strict_json_with_thinking_le
             return iter(fake_models)
 
     class _FakeAioModels:
+        def __init__(self) -> None:
+            self.calls = 0
+
         async def generate_content(self, *, model: str, contents: str, config: Any) -> Any:
+            self.calls += 1
             captured["model"] = model
             captured["config"] = config
+            captured["calls"] = self.calls
             return SimpleNamespace(
                 text=json.dumps(
                     {
@@ -89,6 +94,7 @@ async def test_probe_llm_lists_models_and_validates_strict_json_with_thinking_le
     result = await _PROBE_LLM.run_llm_probe(
         settings=settings,
         strategy=strategy,
+        timeout_override=5.0,
         list_models=True,
         genai_client=fake_client,
         out=out,
@@ -96,9 +102,30 @@ async def test_probe_llm_lists_models_and_validates_strict_json_with_thinking_le
 
     assert len(result["models"]) == 2
     assert {m["model_id"] for m in result["models"]} == {"gemini-helium", "gemini-4-neon"}
+    assert result["timeout_seconds"] == pytest.approx(5.0)
+    assert captured["calls"] == 2
+    assert len(result["runs"]) == 2
+    assert result["runs"][0]["label"] == "cold"
+    assert result["runs"][1]["label"] == "warm"
+    assert result["latency_comparison"]["cold_latency_ms"] >= 0.0
+    assert result["latency_comparison"]["warm_latency_ms"] >= 0.0
+    assert result["latency_comparison"]["all_strict_json_ok"] is True
     assert result["inference"]["strict_json_ok"] is True
     assert result["inference"]["decision"]["action"] == "BUY"
     assert result["inference"]["thinking_level"] == "LOW"
     assert captured["config"].thinking_config.thinking_level == genai_types.ThinkingLevel.LOW
     assert captured["config"].thinking_config.thinking_budget is None
-    assert "SUPER_SECRET_GEMINI_KEY" not in out.getvalue()
+    rendered = out.getvalue()
+    assert "Cold vs Warm Latency Comparison" in rendered
+    assert "SUPER_SECRET_GEMINI_KEY" not in rendered
+
+
+def test_probe_llm_cli_timeout_and_runs_defaults() -> None:
+    defaults = _PROBE_LLM._parse_args([])
+    assert defaults.timeout == pytest.approx(5.0)
+    assert defaults.runs == 2
+
+    custom = _PROBE_LLM._parse_args(["--timeout", "7.5", "--runs", "3", "--no-list"])
+    assert custom.timeout == pytest.approx(7.5)
+    assert custom.runs == 3
+    assert custom.no_list is True

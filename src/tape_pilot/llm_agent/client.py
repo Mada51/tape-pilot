@@ -75,7 +75,7 @@ class BaseLLMProvider(ABC):
         *,
         provider_name: str,
         model: str,
-        timeout_seconds: float = 3.0,
+        timeout_seconds: float = 5.0,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be > 0")
@@ -210,7 +210,7 @@ class GeminiProvider(BaseLLMProvider):
         api_key: str,
         model: str,
         thinking_level: ThinkingLevelSetting | str = ThinkingLevelSetting.LOW,
-        timeout_seconds: float = 3.0,
+        timeout_seconds: float = 5.0,
         genai_client: Any | None = None,
     ) -> None:
         if not model.strip():
@@ -299,7 +299,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         model: str,
         api_key: str = "",
         temperature: float = 0.1,
-        timeout_seconds: float = 3.0,
+        timeout_seconds: float = 5.0,
         use_json_object_mode: bool = False,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -477,7 +477,7 @@ class MockLLMClient(BaseLLMProvider):
         responses: list[LLMDecision | str | Exception] | None = None,
         responder: Callable[[dict[str, Any]], LLMDecision] | None = None,
         simulated_delay_seconds: float = 0.0,
-        timeout_seconds: float = 3.0,
+        timeout_seconds: float = 5.0,
         model: str = "mock-tape-reader",
     ) -> None:
         super().__init__(
