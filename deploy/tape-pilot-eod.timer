@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekday KST 15:45 EOD AI self-improvement optimizer timer for tape-pilot
+
+[Timer]
+# 평일(월~금) KST 15:45 실행 (장 마감 강제 청산 15:18 및 봇 종료 15:25 이후 안전 실행)
+OnCalendar=Mon..Fri *-*-* 15:45:00 Asia/Seoul
+Unit=tape-pilot-eod.service
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
