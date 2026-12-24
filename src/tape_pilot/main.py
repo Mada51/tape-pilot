@@ -8,13 +8,14 @@ import logging
 import signal
 import sys
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 import uvicorn
 
 from tape_pilot.config import (
@@ -265,6 +266,8 @@ class TradingOrchestrator:
         replay_speed: float | None = None,
         export_dir: Path | str | None = None,
         housekeeping_interval_seconds: float = 1.0,
+        http_client: httpx.AsyncClient | None = None,
+        ws_connect_fn: Callable[..., Any] | None = None,
     ) -> None:
         self._settings = settings
         self._strategy = strategy
@@ -280,6 +283,8 @@ class TradingOrchestrator:
         self._replay_speed = settings.replay_speed if replay_speed is None else max(0.0, replay_speed)
         self._export_dir = Path(export_dir or strategy.execution.export_dir)
         self._housekeeping_interval = max(0.05, housekeeping_interval_seconds)
+        self._http_client = http_client
+        self._ws_connect_fn = ws_connect_fn
 
         # Core runtime components (initialized in setup())
         self._db: Database | None = None
@@ -353,6 +358,42 @@ class TradingOrchestrator:
     @property
     def position_monitor(self) -> PositionMonitor:
         return self._position_monitor
+
+    @property
+    def risk_manager(self) -> RiskManager:
+        return self._risk_manager
+
+    @property
+    def rate_limiter(self) -> PriorityTokenBucketLimiter | None:
+        return self._rate_limiter
+
+    @property
+    def rest_client(self) -> KiwoomRESTClient | None:
+        return self._rest_client
+
+    @property
+    def ws_client(self) -> KiwoomWSClient | None:
+        return self._ws_client
+
+    @property
+    def llm_provider(self) -> BaseLLMProvider | None:
+        return self._llm_provider
+
+    @property
+    def agent(self) -> LLMDecisionAgent | None:
+        return self._agent
+
+    @property
+    def condition_screener(self) -> ConditionSearchScreener | None:
+        return self._condition_screener
+
+    @property
+    def ranking_screener(self) -> RankingRestScreener | None:
+        return self._ranking_screener
+
+    @property
+    def recorder(self) -> TickRecorder | None:
+        return self._recorder
 
     @property
     def market_data(self) -> MarketDataEngine:
@@ -462,8 +503,8 @@ class TradingOrchestrator:
 
     # --- Lifecycle: Startup & Shutdown ---
 
-    async def setup(self) -> None:
-        """Initialize DB, Broker, startup reconciliation, Screener/Watchlist, LLM, and Dashboard."""
+    async def setup(self, *, connect_external: bool = True) -> None:
+        """Initialize DB, Broker, Screener/Watchlist, LLM, Dashboard, and (optionally) external I/O."""
         if self._is_started:
             return
 
@@ -516,16 +557,18 @@ class TradingOrchestrator:
                 app_secret=self._settings.kiwoom_app_secret.get_secret_value(),
                 timeout_seconds=self._settings.kiwoom_http_timeout_seconds,
                 refresh_margin_seconds=self._settings.kiwoom_token_refresh_margin_seconds,
+                http_client=self._http_client,
             )
             self._rate_limiter = PriorityTokenBucketLimiter(
                 rate_per_sec=self._settings.kiwoom_rest_rate_limit_per_sec,
-                burst_capacity=self._settings.kiwoom_rest_burst_capacity,
+                capacity=self._settings.kiwoom_rest_burst_capacity,
             )
             self._rest_client = KiwoomRESTClient(
                 base_url=self._settings.effective_kiwoom_rest_url,
                 auth=self._auth,
                 rate_limiter=self._rate_limiter,
                 timeout_seconds=self._settings.kiwoom_http_timeout_seconds,
+                http_client=self._http_client,
             )
             self._ws_client = KiwoomWSClient(
                 ws_url=self._settings.effective_kiwoom_ws_url,
@@ -534,6 +577,7 @@ class TradingOrchestrator:
                 reconnect_max_seconds=self._settings.kiwoom_ws_reconnect_max_seconds,
                 ping_interval_seconds=self._settings.kiwoom_ws_ping_interval_seconds,
                 max_active_conditions=self._strategy.screener.max_active_conditions,
+                connect_fn=self._ws_connect_fn,
             )
             self._broker = KiwoomBroker(
                 strategy=self._strategy,
@@ -575,8 +619,18 @@ class TradingOrchestrator:
             metadata_provider=self._watchlist.get_symbol_metadata,
         )
 
-        # 5. Startup broker reconciliation (paper/live) -> protect existing holdings immediately
+        # Wire WS callbacks & optional raw 0B/0D tick recorder before connecting
         if mode in (BotMode.PAPER, BotMode.LIVE):
+            assert self._ws_client is not None
+            self._ws_client.on_orderbook(self.handle_orderbook)
+            self._ws_client.on_trade(self.handle_trade)
+            if self._record_ticks:
+                self._recorder = TickRecorder(replay_dir=Path("data/replays"))
+                self._ws_client.on_raw_market_frame(self._recorder.record_raw_frame)
+                logger.info("TickRecorder enabled -> %s", self._recorder.output_path)
+
+        # 5. Startup broker reconciliation & external WS login (paper/live)
+        if mode in (BotMode.PAPER, BotMode.LIVE) and connect_external:
             summary, existing_positions = await self._broker.reconcile_on_startup()
             self._account_summary = summary
             holdings_val = sum(
@@ -591,16 +645,8 @@ class TradingOrchestrator:
                     pos.position_id = await self._repo.open_position(pos)
                 self._last_highest_persisted[sym] = pos.highest_price
 
-            # Wire WS callbacks & optional raw 0B/0D tick recorder
-            assert self._ws_client is not None
-            self._ws_client.on_orderbook(self.handle_orderbook)
-            self._ws_client.on_trade(self.handle_trade)
-            if self._record_ticks:
-                self._recorder = TickRecorder(replay_dir=Path("data/replays"))
-                self._ws_client.on_raw_market_frame(self._recorder.record_raw_frame)
-                logger.info("TickRecorder enabled -> %s", self._recorder.output_path)
-
             # Login WS -> subscribe 00/04 -> register TAPE_EARLY_BREAK condition (or fallback)
+            assert self._ws_client is not None
             await self._ws_client.start()
             await self._ws_client.wait_connected(timeout=15.0)
             await self._ws_client.enable_account_streams()
@@ -648,9 +694,6 @@ class TradingOrchestrator:
 
     async def shutdown(self) -> RunReport:
         """Gracefully stop loops, WS/REST/broker/recorder, export daily CSV, and close SQLite."""
-        assert self._repo is not None
-        assert self._db is not None
-
         if self._housekeeping_task is not None:
             self._housekeeping_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -671,6 +714,9 @@ class TradingOrchestrator:
         if self._rest_client is not None:
             with suppress(Exception):
                 await self._rest_client.close()
+        if self._rate_limiter is not None:
+            with suppress(Exception):
+                await self._rate_limiter.close()
         if self._auth is not None:
             with suppress(Exception):
                 await self._auth.close()
@@ -680,6 +726,15 @@ class TradingOrchestrator:
         if self._recorder is not None:
             self._recorder.close()
             self._recorder = None
+
+        if self._db is None or self._repo is None:
+            return RunReport(
+                mode=self._settings.bot_mode.value,
+                events_processed=self._events_processed,
+                summary=DailySummary(),
+                initial_cash_krw=self._initial_equity_krw,
+                final_cash_krw=self._current_available_cash_krw(),
+            )
 
         # Auto-export daily CSV journal before closing DB
         csv_path: Path | None = None
@@ -724,10 +779,10 @@ class TradingOrchestrator:
 
     async def run(self) -> RunReport:
         """Run the full orchestrator lifecycle in replay, paper, or live mode."""
-        await self.setup()
-        await self._start_dashboard_server()
-
         try:
+            await self.setup()
+            await self._start_dashboard_server()
+
             if self._settings.bot_mode == BotMode.REPLAY:
                 await self._run_replay()
             else:
