@@ -448,7 +448,10 @@ async def test_program_supply_ka90008_parsing_and_stage1_net_sell_surge_gate() -
                 "ndiffpro_trst_netprps_amt": "-1800",
             }
 
-    cache = ProgramSupplyCache(ProgramSupplyConfig(), rest_client=_FakeSupplyRest())
+    cache = ProgramSupplyCache(
+        ProgramSupplyConfig(fetch_sector_program_detail=True),
+        rest_client=_FakeSupplyRest(),
+    )
     now = datetime(2026, 3, 2, 0, 35, 0, tzinfo=UTC)
     res = await cache.poll_symbols(["A005930"], now=now)
     snap = res["005930"]
@@ -879,3 +882,389 @@ def test_market_data_engine_wires_candles_regime_and_supply_zero_latency() -> No
     assert snap.program_supply is not None
     assert snap.program_supply.program_net_buy_krw == 1_000_000_000
     assert snap.candles.trend_3m_label == "NEUTRAL"
+
+
+# ---------------------------------------------------------------------------
+# 7. Real Paper-Probe Regressions: Double-Sign Parsing, ka90008 200-row 5m Delta,
+#    Blank ka10010 Handling, and .jsonl.gz Compression + Retention + Loader
+# ---------------------------------------------------------------------------
+
+
+def test_kiwoom_double_sign_normalization_and_signed_million_krw() -> None:
+    """Verify Kiwoom '--16', '--84', '++32136' strings normalize cleanly without ValueError or sign flip."""
+    from tape_pilot.kiwoom.schemas import (
+        normalize_kiwoom_numeric_str,
+        parse_padded_float,
+        parse_padded_int,
+        parse_signed_million_krw,
+        parse_signed_volume_with_side,
+    )
+
+    # Double minus stays single negative (never flips to positive!)
+    assert normalize_kiwoom_numeric_str("--16") == "-16"
+    assert normalize_kiwoom_numeric_str("--84") == "-84"
+    assert normalize_kiwoom_numeric_str("---120") == "-120"
+    assert normalize_kiwoom_numeric_str("++32136") == "+32136"
+    assert normalize_kiwoom_numeric_str("+-16") == "-16"
+    assert normalize_kiwoom_numeric_str("--") == ""
+
+    assert parse_padded_int("--16") == -16
+    assert parse_padded_int("--84") == -84
+    assert parse_padded_int("++32136") == 32_136
+    assert parse_padded_int("--16", absolute=True) == 16
+    assert parse_padded_int("--", default=-999) == -999
+
+    assert parse_padded_float("--0.45") == pytest.approx(-0.45)
+    assert parse_padded_float("++1.25") == pytest.approx(1.25)
+    assert parse_padded_float("--16.5", absolute=True) == pytest.approx(16.5)
+
+    # Real 005930 paper probe million-KRW conversion (x 1,000,000)
+    assert parse_signed_million_krw("+32136") == 32_136_000_000
+    assert parse_signed_million_krw("32136") == 32_136_000_000
+    assert parse_signed_million_krw("--16") == -16_000_000
+    assert parse_signed_million_krw("--1200") == -1_200_000_000
+
+    side_sell, qty_sell = parse_signed_volume_with_side("--84")
+    assert side_sell == TradeDirection.SELL and qty_sell == 84
+    side_buy, qty_buy = parse_signed_volume_with_side("++50")
+    assert side_buy == TradeDirection.BUY and qty_buy == 50
+
+
+@pytest.mark.asyncio
+async def test_ka90008_200_rows_first_poll_5m_delta_million_krw_and_default_skips_ka10010() -> None:
+    """Verify ka90008 200-row desc `tm` computes instant 5m delta on poll #1 in KRW and skips ka10010 by default."""
+    # Build 200 realistic descending rows spaced 3s apart (total span = 597s ~ 10 minutes)
+    # Latest tm = 10:59:00 (+32136M = 32,136,000,000 KRW), 5m earlier = 10:54:00 (idx 100, +30000M -> delta = +2,136,000,000 KRW)
+    base_sec = 10 * 3600 + 59 * 60
+    rows_200: list[dict[str, str]] = []
+    for idx in range(200):
+        t_sec = base_sec - idx * 3
+        hh, rem = divmod(t_sec, 3600)
+        mm, ss = divmod(rem, 60)
+        if idx == 0:
+            net_m = "+32136"
+            irds = "--16"
+            qty_irds = "--84"
+        elif idx == 100:  # exact 300s earlier (10:54:00)
+            net_m = "+30000"
+            irds = "+10"
+            qty_irds = "+50"
+        elif idx < 100:
+            net_m = f"+{32136 - idx * 20}"
+            irds = "--16"
+            qty_irds = "--84"
+        else:
+            net_m = f"+{30000 - (idx - 100) * 15}"
+            irds = "+5"
+            qty_irds = "+20"
+        rows_200.append(
+            {
+                "tm": f"{hh:02d}{mm:02d}{ss:02d}",
+                "prm_netprps_amt": net_m,
+                "prm_netprps_amt_irds": irds,
+                "prm_netprps_qty_irds": qty_irds,
+            }
+        )
+
+    class _RealProbeRest:
+        def __init__(self) -> None:
+            self.ka10010_calls = 0
+
+        async def get_symbol_program_trend(
+            self, *, symbol: str, date: str, amt_qty_tp: str = "1"
+        ) -> dict[str, Any]:
+            assert symbol == "005930" and amt_qty_tp == "1"
+            return {"stk_tm_prm_trde_trnsn": rows_200}
+
+        async def get_sector_program_flow(self, *, symbol: str) -> dict[str, Any]:
+            self.ka10010_calls += 1
+            return {"dfrt_trst_netprps_amt": "", "ndiffpro_trst_netprps_amt": ""}
+
+        async def get_program_trading_status(
+            self, *, date: str, mrkt_tp: str, stex_tp: str = "1"
+        ) -> dict[str, Any]:
+            if mrkt_tp == "P00101":
+                return {"stk_prm_trde_prst": [{"stk_cd": "005930", "netprps_prica": "32136"}]}
+            return {"stk_prm_trde_prst": []}
+
+    rest = _RealProbeRest()
+    cache = ProgramSupplyCache(ProgramSupplyConfig(), rest_client=rest)
+    now = datetime(2026, 12, 24, 1, 59, 0, tzinfo=UTC)  # 10:59:00 KST
+
+    res = await cache.poll_symbols(["005930"], now=now)
+    snap = res["005930"]
+    assert snap.status == SupplyStatus.AVAILABLE
+    assert snap.source == "ka90008"
+    assert snap.program_net_buy_krw == 32_136_000_000
+    assert snap.program_delta_5m_krw == 2_136_000_000
+    assert snap.non_arb_net_buy_krw is None
+    # ka10010 is disabled by default so zero wasted REST calls
+    assert rest.ka10010_calls == 0
+
+    # Also verify ka90004 `netprps_prica="32136"` converts to exact million KRW
+    class _Ka90004OnlyRest(_RealProbeRest):
+        async def get_symbol_program_trend(self, **_: Any) -> dict[str, Any]:
+            return {"stk_tm_prm_trde_trnsn": []}
+
+    cache_fb = ProgramSupplyCache(ProgramSupplyConfig(), rest_client=_Ka90004OnlyRest())
+    res_fb = await cache_fb.poll_symbols(["005930"], now=now)
+    assert res_fb["005930"].source == "ka90004:P00101"
+    assert res_fb["005930"].program_net_buy_krw == 32_136_000_000
+
+
+@pytest.mark.asyncio
+async def test_ka10010_blank_fields_keeps_ka90008_healthy_and_latches_unavailable() -> None:
+    """When opt-in ka10010 returns all empty strings on mock server, ka90008 stays AVAILABLE and stops retrying ka10010."""
+
+    class _BlankKa10010Rest:
+        def __init__(self) -> None:
+            self.ka10010_calls = 0
+
+        async def get_symbol_program_trend(self, **_: Any) -> dict[str, Any]:
+            return {
+                "stk_tm_prm_trde_trnsn": [
+                    {"tm": "105900", "prm_netprps_amt": "--1500"},
+                    {"tm": "105355", "prm_netprps_amt": "-200"},
+                ]
+            }
+
+        async def get_sector_program_flow(self, *, symbol: str) -> dict[str, Any]:
+            self.ka10010_calls += 1
+            return {
+                "dfrt_trst_netprps_amt": "",
+                "ndiffpro_trst_netprps_amt": "   ",
+            }
+
+    rest = _BlankKa10010Rest()
+    cache = ProgramSupplyCache(
+        ProgramSupplyConfig(fetch_sector_program_detail=True),
+        rest_client=rest,
+    )
+    now = datetime(2026, 12, 24, 1, 59, 0, tzinfo=UTC)
+
+    res1 = await cache.poll_symbols(["005930"], now=now)
+    snap1 = res1["005930"]
+    assert snap1.status == SupplyStatus.AVAILABLE
+    assert snap1.program_net_buy_krw == -1_500_000_000
+    assert snap1.program_delta_5m_krw == -1_300_000_000
+    assert snap1.non_arb_net_buy_krw is None
+    assert rest.ka10010_calls == 1
+
+    # Second poll skips ka10010 cleanly because blank response was latched
+    res2 = await cache.poll_symbols(["005930"], now=now + timedelta(seconds=30))
+    assert res2["005930"].status == SupplyStatus.AVAILABLE
+    assert rest.ka10010_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_tick_recorder_auto_compresses_jsonl_gz_rolls_over_and_enforces_retention(
+    tmp_path: Path,
+) -> None:
+    """Verify .jsonl -> .jsonl.gz auto-compression, transparent gzip replay loading, daily rollover, and 30d retention."""
+    import gzip
+    import os
+
+    from tape_pilot.market_data.recorder import cleanup_expired_recordings
+    from tape_pilot.screener.replay_condition import ReplayConditionSimulator
+
+    replays_dir = tmp_path / "replays"
+    replays_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed expired recordings (> 30 days old by mtime and by tape_YYYYMMDD name) + protected sample fixture
+    ref_now = datetime(2026, 12, 24, 1, 0, 0, tzinfo=UTC)  # 2026-12-24 10:00 KST
+    old_by_mtime = replays_dir / "old_session.jsonl.gz"
+    with gzip.open(old_by_mtime, "wt", encoding="utf-8") as fp:
+        fp.write('{"type":"0B"}\n')
+    old_epoch = (ref_now - timedelta(days=45)).timestamp()
+    os.utime(old_by_mtime, (old_epoch, old_epoch))
+
+    old_by_name = replays_dir / "tape_20261001_090000.jsonl.gz"
+    with gzip.open(old_by_name, "wt", encoding="utf-8") as fp:
+        fp.write('{"type":"0B"}\n')
+
+    recent_file = replays_dir / "tape_20261220_090000.jsonl.gz"
+    with gzip.open(recent_file, "wt", encoding="utf-8") as fp:
+        fp.write('{"type":"0B"}\n')
+
+    protected_sample = replays_dir / "sample_all_scenarios.jsonl"
+    protected_sample.write_text('{"type":"02"}\n', encoding="utf-8")
+    os.utime(protected_sample, (old_epoch, old_epoch))
+
+    # 1. Default TickRecorder auto-compresses on close (source .jsonl removed) and cleans expired files
+    session_path = replays_dir / "session_test.jsonl"
+    rec = TickRecorder(output_path=session_path, retention_days=30)
+    rec.record_regime(
+        MarketRegimeSnapshot(
+            regime=MarketRegimeState.RISK_ON,
+            source="ka20001:201",
+            index_value=355.0,
+            regime_5m_change_pct=0.25,
+            updated_at=ref_now,
+        )
+    )
+    rec.record_trade(
+        TradeTick(
+            symbol="005930",
+            price=183_300,
+            volume=10,
+            direction=TradeDirection.BUY,
+            timestamp=ref_now + timedelta(seconds=1),
+        )
+    )
+    gz_path = rec.close(now=ref_now)
+    assert gz_path is not None
+    assert gz_path.name == "session_test.jsonl.gz"
+    assert gz_path.exists()
+    assert not session_path.exists()
+
+    # Expired recordings deleted; recent and sample_* preserved
+    assert not old_by_mtime.exists()
+    assert not old_by_name.exists()
+    assert recent_file.exists()
+    assert protected_sample.exists()
+
+    # 2. ReplayFeed transparently loads BOTH explicit .jsonl.gz and original .jsonl fallback path
+    feed_gz = ReplayFeed.from_jsonl(gz_path)
+    assert len(feed_gz.items) == 2
+    assert feed_gz.items[0].kind == REPLAY_EVENT_REGIME
+    assert feed_gz.items[1].kind == "0B"
+
+    feed_fallback = ReplayFeed.from_jsonl(session_path)
+    assert len(feed_fallback.items) == 2
+
+    # ReplayConditionSimulator also transparently loads .jsonl.gz
+    cond_gz = replays_dir / "cond_events.jsonl.gz"
+    with gzip.open(cond_gz, "wt", encoding="utf-8") as fp:
+        fp.write(
+            json.dumps(
+                {
+                    "symbol": "A005930",
+                    "condition_name": "TAPE_EARLY_BREAK",
+                    "action": "I",
+                    "timestamp": ref_now.isoformat(),
+                }
+            )
+            + "\n"
+        )
+    sim = ReplayConditionSimulator.from_jsonl(cond_gz)
+    assert len(sim.events) == 1
+    assert sim.events[0].symbol == "005930"
+
+    # 3. Daily rollover compresses Day 1 .jsonl -> .jsonl.gz automatically when KST date advances
+    day1_ts = datetime(2026, 12, 24, 6, 0, 0, tzinfo=UTC)  # 2026-12-24 15:00 KST
+    day2_ts = datetime(2026, 12, 25, 0, 5, 0, tzinfo=UTC)  # 2026-12-25 09:05 KST
+    auto_rec = TickRecorder(replay_dir=replays_dir, retention_days=30, now=day1_ts)
+    day1_jsonl = auto_rec.output_path
+    auto_rec.record_trade(
+        TradeTick(symbol="005930", price=183_300, volume=5, direction=TradeDirection.BUY, timestamp=day1_ts)
+    )
+    # Writing Day 2 tick triggers automatic daily rollover + compression of Day 1 file
+    auto_rec.record_trade(
+        TradeTick(symbol="005930", price=184_000, volume=5, direction=TradeDirection.BUY, timestamp=day2_ts)
+    )
+    day1_gz = Path(f"{day1_jsonl}.gz")
+    assert day1_gz.exists()
+    assert not day1_jsonl.exists()
+    assert auto_rec.output_path != day1_jsonl
+
+    day2_gz = auto_rec.close(now=day2_ts)
+    assert day2_gz is not None and day2_gz.suffix == ".gz" and day2_gz.exists()
+    assert len(ReplayFeed.from_jsonl(day1_gz).items) == 1
+    assert len(ReplayFeed.from_jsonl(day2_gz).items) == 1
+
+    # Direct cleanup helper returns empty list when nothing else is expired
+    assert cleanup_expired_recordings(replays_dir, retention_days=30, now=day2_ts) == []
+
+
+@pytest.mark.asyncio
+async def test_program_supply_ka90008_sequential_pacing_and_429_resilience() -> None:
+    """Verify ka90008 polls symbols sequentially with >= 0.40s pacing (no burst) and halts cycle on HTTP 429."""
+    import asyncio
+
+    from tape_pilot.kiwoom.exceptions import KiwoomRateLimitError
+
+    events: list[str] = []
+    sleeps: list[float] = []
+    active_calls = 0
+    max_concurrent_calls = 0
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        events.append(f"sleep:{delay:.2f}")
+
+    class _PacingRest:
+        def __init__(self, rate_limit_symbol: str | None = None) -> None:
+            self.rate_limit_symbol = rate_limit_symbol
+            self.called_symbols: list[str] = []
+
+        async def get_symbol_program_trend(
+            self, *, symbol: str, date: str, amt_qty_tp: str = "1"
+        ) -> dict[str, Any]:
+            nonlocal active_calls, max_concurrent_calls
+            active_calls += 1
+            max_concurrent_calls = max(max_concurrent_calls, active_calls)
+            try:
+                events.append(f"call:{symbol}")
+                self.called_symbols.append(symbol)
+                await asyncio.sleep(0)
+                if symbol == self.rate_limit_symbol:
+                    raise KiwoomRateLimitError("Kiwoom REST 429 rate limit exhausted on TR ka90008")
+                return {
+                    "stk_tm_prm_trde_trnsn": [
+                        {"tm": "105900", "prm_netprps_amt": "+1000"},
+                        {"tm": "105400", "prm_netprps_amt": "+900"},
+                    ]
+                }
+            finally:
+                active_calls -= 1
+
+    # 1. Default 0.40s pacing across 4 symbols (with duplicate input deduplicated)
+    rest = _PacingRest()
+    cache = ProgramSupplyCache(ProgramSupplyConfig(), rest_client=rest, sleep=fake_sleep)
+    now = datetime(2026, 12, 24, 1, 59, 0, tzinfo=UTC)
+
+    res = await cache.poll_symbols(["005930", "000660", "A005930", "035420", "005380"], now=now)
+    assert set(res.keys()) == {"005930", "000660", "035420", "005380"}
+    assert max_concurrent_calls == 1
+    assert sleeps == [pytest.approx(0.40), pytest.approx(0.40), pytest.approx(0.40)]
+    assert events == [
+        "call:005930",
+        "sleep:0.40",
+        "call:000660",
+        "sleep:0.40",
+        "call:035420",
+        "sleep:0.40",
+        "call:005380",
+    ]
+
+    # 2. Configurable custom pacing interval (e.g. 0.75s)
+    custom_sleeps: list[float] = []
+
+    async def custom_sleep(delay: float) -> None:
+        custom_sleeps.append(delay)
+
+    cache_custom = ProgramSupplyCache(
+        ProgramSupplyConfig(symbol_poll_pacing_seconds=0.75),
+        rest_client=_PacingRest(),
+        sleep=custom_sleep,
+    )
+    await cache_custom.poll_symbols(["005930", "000660"], now=now)
+    assert custom_sleeps == [pytest.approx(0.75)]
+
+    # 3. Transient HTTP 429 halts remaining symbols in current cycle WITHOUT permanently disabling ka90008
+    rest_429 = _PacingRest(rate_limit_symbol="000660")
+    cache_429 = ProgramSupplyCache(ProgramSupplyConfig(), rest_client=rest_429, sleep=custom_sleep)
+    res_429 = await cache_429.poll_symbols(["005930", "000660", "035420"], now=now)
+    assert list(res_429.keys()) == ["005930"]
+    assert rest_429.called_symbols == ["005930", "000660"]  # Did NOT hammer 035420 after 429!
+
+    # Next cycle after transient 429 recovers cleanly using ka90008 (not permanently disabled)
+    rest_429.rate_limit_symbol = None
+    res_recovered = await cache_429.poll_symbols(
+        ["005930", "000660"],
+        now=now + timedelta(seconds=30),
+    )
+    assert res_recovered["000660"].status == SupplyStatus.AVAILABLE
+    assert res_recovered["000660"].source == "ka90008"
+
+

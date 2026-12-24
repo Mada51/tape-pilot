@@ -54,6 +54,8 @@ market_data:
   max_ticks_per_symbol: 5000
   wall_volume_multiplier: 2.5            # 평균 호가 잔량 대비 2.5배 이상이면 대량 호가벽으로 탐지
   record_ticks_in_paper: false           # true면 paper 모드 실시간 0B/0D/REGIME/SUPPLY를 data/replays/에 녹화
+  compress_recordings: true              # 녹화 종료 및 일일 롤오버 시 .jsonl -> .jsonl.gz 자동 압축(원본 삭제)
+  retention_days: 30                     # 녹화 파일 자동 보존 기간 (일; 초과분 자동 정리)
   max_1m_candles: 120                    # 종목별 메모리 보관 1분봉 최대 개수
   max_3m_candles: 120                    # 종목별 메모리 보관 3분봉 최대 개수
   recent_3m_high_lookback: 10            # 최근 N개 완성 3분봉 고점 대비 거리 계산용
@@ -73,8 +75,10 @@ market_regime:
   stale_seconds: 90.0                    # 데이터 지연 시 NEUTRAL 안전 폴백(fail-open)
 
 program_supply:
-  enabled: true                          # 종목별 프로그램(비차익/차익) 순매수 비동기 캐시 활성화
+  enabled: true                          # 종목별 프로그램 순매수 비동기 캐시 활성화 (ka90008 우선, ka90004 폴백)
   poll_interval_seconds: 25.0            # 20~30초 주기 비동기 폴링
+  symbol_poll_pacing_seconds: 0.40       # 종목별 ka90008 순차 호출 최소 간격 (초; HTTP 429 연속 발생 방지)
+  fetch_sector_program_detail: false     # ka10010 차익/비차익 상세 조회 (모의서버 빈 문자열 응답 -> 기본 비활성)
   block_on_net_sell_surge: true          # 최근 5분 프로그램 대규모 순매도 전환 시 신규 진입 차단
   net_sell_surge_5m_krw: -1000000000     # 5분 순매수 증감 <= -10억원 시 진입 차단 (0이면 차단 비활성화)
   stale_seconds: 120.0                   # 데이터 지연/미지원 시 UNKNOWN 안전 폴백(fail-open)

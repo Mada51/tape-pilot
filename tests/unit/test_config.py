@@ -139,6 +139,8 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.risk.trailing_min_profit_pct == pytest.approx(0.30)
     assert strategy.risk.llm_sell_weak_profit_guard_pct == pytest.approx(0.35)
 
+    assert strategy.market_data.compress_recordings is True
+    assert strategy.market_data.recording_retention_days == 30
     assert strategy.market_data.max_1m_candles == 120
     assert strategy.market_data.max_3m_candles == 120
     assert strategy.market_data.recent_3m_high_lookback == 10
@@ -152,6 +154,8 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.market_regime.proxy_symbol == "069500"
 
     assert strategy.program_supply.enabled is True
+    assert strategy.program_supply.symbol_poll_pacing_seconds == pytest.approx(0.40)
+    assert strategy.program_supply.fetch_sector_program_detail is False
     assert strategy.program_supply.block_on_net_sell_surge is True
     assert strategy.program_supply.net_sell_surge_5m_krw == -1_000_000_000
 

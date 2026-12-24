@@ -226,7 +226,7 @@ def test_market_data_engine_features_breakout_acceleration_and_metadata() -> Non
 @pytest.mark.asyncio
 async def test_tick_recorder_persists_raw_0b_0d_jsonl_roundtrip(tmp_path: Path) -> None:
     out_file = tmp_path / "replays" / "session.jsonl"
-    recorder = TickRecorder(output_path=out_file)
+    recorder = TickRecorder(output_path=out_file, compress_on_close=False)
 
     await recorder.record_raw_frame("0B", "A005930", {"10": "+71200", "15": "+120"})
     await recorder.record_raw_frame(

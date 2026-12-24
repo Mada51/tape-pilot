@@ -663,9 +663,18 @@ class TradingOrchestrator:
                 self._ws_client.on_orderbook(self.handle_orderbook)
                 self._ws_client.on_trade(self.handle_trade)
                 if self._record_ticks:
-                    self._recorder = TickRecorder(replay_dir=Path("data/replays"))
+                    self._recorder = TickRecorder(
+                        replay_dir=Path("data/replays"),
+                        compress_on_close=self._strategy.market_data.compress_recordings,
+                        retention_days=self._strategy.market_data.recording_retention_days,
+                    )
                     self._ws_client.on_raw_market_frame(self._recorder.record_raw_frame)
-                    logger.info("TickRecorder enabled -> %s", self._recorder.output_path)
+                    logger.info(
+                        "TickRecorder enabled -> %s (compress=%s, retention=%dd)",
+                        self._recorder.output_path,
+                        self._recorder.compress_on_close,
+                        self._recorder.retention_days or 0,
+                    )
 
             # 5. Startup broker reconciliation & external WS login (paper/live)
             if mode in (BotMode.PAPER, BotMode.LIVE) and connect_external:
@@ -853,7 +862,14 @@ class TradingOrchestrator:
 
     async def _run_replay(self) -> None:
         if not self._replay_file_path.exists():
-            if self._replay_file_path == Path("data/replays/sample_all_scenarios.jsonl"):
+            gz_candidate = (
+                Path(f"{self._replay_file_path}.gz")
+                if self._replay_file_path.suffix == ".jsonl"
+                else None
+            )
+            if gz_candidate is not None and gz_candidate.exists():
+                self._replay_file_path = gz_candidate
+            elif self._replay_file_path == Path("data/replays/sample_all_scenarios.jsonl"):
                 logger.info("Default replay scenario file missing; generating synthetic scenarios...")
                 generate_default_replay_files(self._replay_file_path.parent)
             else:
@@ -1339,6 +1355,9 @@ class TradingOrchestrator:
                 self._last_account_sync_mono = loop_now
 
             await self._poll_multifactor_context(now=ref_utc, force=False)
+            if self._recorder is not None:
+                with suppress(Exception):
+                    self._recorder.maybe_rollover(now=ref_utc)
 
         await self._refresh_dashboard_state(emit=True)
 

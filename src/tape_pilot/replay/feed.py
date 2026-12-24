@@ -149,11 +149,11 @@ class ReplayFeed:
 
     @classmethod
     def from_jsonl(cls, path: Path | str, *, speed: float = 0.0) -> ReplayFeed:
-        file_path = Path(path)
-        if not file_path.exists():
-            raise FileNotFoundError(f"Replay file not found: {file_path}")
+        """Load events from a plain `.jsonl` or gzipped `.jsonl.gz` replay recording."""
+        from tape_pilot.market_data.recorder import open_jsonl_text
+
         loaded: list[ReplayItem] = []
-        with file_path.open("r", encoding="utf-8") as fp:
+        with open_jsonl_text(path) as fp:
             for line in fp:
                 parsed = parse_replay_line(line)
                 if parsed is not None:
