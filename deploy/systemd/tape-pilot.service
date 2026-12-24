@@ -1,0 +1,24 @@
+[Unit]
+Description=tape-pilot KRX Intraday Scalping Bot (Paper Mode + Dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/tape-pilot
+EnvironmentFile=/home/ubuntu/tape-pilot/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Seoul
+ExecStart=/home/ubuntu/tape-pilot/.venv/bin/python -m tape_pilot.main --mode paper --record --dashboard
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tape-pilot
+
+[Install]
+WantedBy=multi-user.target

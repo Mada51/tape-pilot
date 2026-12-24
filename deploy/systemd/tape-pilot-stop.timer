@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekday KST 15:25 graceful stop timer for tape-pilot
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:25:00 Asia/Seoul
+Unit=tape-pilot-stop.service
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

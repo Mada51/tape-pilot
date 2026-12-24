@@ -1,0 +1,8 @@
+[Unit]
+Description=Start tape-pilot KRX scalping bot before market open
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl start tape-pilot.service

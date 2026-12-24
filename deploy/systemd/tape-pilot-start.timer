@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekday KST 08:45 auto-start timer for tape-pilot
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:45:00 Asia/Seoul
+Unit=tape-pilot-start.service
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

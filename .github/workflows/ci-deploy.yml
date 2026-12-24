@@ -1,0 +1,106 @@
+name: CI & Deploy to AWS Lightsail
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Lint & Test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run ruff lint check
+        run: ruff check src tests scripts
+
+      - name: Run pytest suite
+        run: pytest -v
+
+  deploy:
+    name: Deploy to Lightsail (main only)
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check Lightsail SSH secrets
+        id: check-secrets
+        env:
+          LIGHTSAIL_HOST: ${{ secrets.LIGHTSAIL_HOST }}
+          LIGHTSAIL_USER: ${{ secrets.LIGHTSAIL_USER }}
+          LIGHTSAIL_SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+        run: |
+          if [[ -n "${LIGHTSAIL_HOST}" && -n "${LIGHTSAIL_USER}" && -n "${LIGHTSAIL_SSH_KEY}" ]]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+            echo "Lightsail deploy secrets detected. Proceeding with SSH deployment."
+          else
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipping deploy: LIGHTSAIL_HOST, LIGHTSAIL_USER, and LIGHTSAIL_SSH_KEY must all be configured."
+          fi
+
+      - name: Deploy via SSH (safe off-hours update)
+        if: steps.check-secrets.outputs.configured == 'true'
+        env:
+          LIGHTSAIL_HOST: ${{ secrets.LIGHTSAIL_HOST }}
+          LIGHTSAIL_USER: ${{ secrets.LIGHTSAIL_USER }}
+          LIGHTSAIL_SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+          printf '%s\n' "${LIGHTSAIL_SSH_KEY}" > "${KEY_FILE}"
+          chmod 600 "${KEY_FILE}"
+
+          ssh \
+            -i "${KEY_FILE}" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=15 \
+            "${LIGHTSAIL_USER}@${LIGHTSAIL_HOST}" \
+            'bash -s' <<'REMOTE_EOF'
+          set -euo pipefail
+          APP_DIR="${HOME}/tape-pilot"
+          cd "${APP_DIR}"
+
+          echo "[deploy] Pulling latest main (fast-forward only)..."
+          git fetch origin main
+          git checkout main
+          git pull --ff-only origin main
+
+          echo "[deploy] Updating package in .venv..."
+          "${APP_DIR}/.venv/bin/pip" install -e .
+
+          if systemctl is-active --quiet tape-pilot.service; then
+            echo "[deploy] tape-pilot.service is active -> restarting safely (SIGINT graceful stop)..."
+            sudo -n systemctl restart tape-pilot.service
+            systemctl is-active --quiet tape-pilot.service
+            echo "[deploy] Restart succeeded."
+          else
+            echo "[deploy] tape-pilot.service is inactive (off-hours) -> code updated without starting."
+          fi
+          REMOTE_EOF

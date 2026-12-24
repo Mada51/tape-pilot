@@ -1,0 +1,6 @@
+[Unit]
+Description=Gracefully stop tape-pilot KRX scalping bot after market close
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl stop tape-pilot.service
