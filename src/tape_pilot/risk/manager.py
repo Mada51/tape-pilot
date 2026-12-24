@@ -98,6 +98,7 @@ class RiskManager:
         daily_realized_pnl_krw: float,
         open_positions: dict[str, Position],
         pending_buy_symbols: set[str] | None = None,
+        pending_sell_symbols: set[str] | None = None,
         daily_unrealized_pnl_krw: float = 0.0,
         now_kst: time | None = None,
         decision_id: int | None = None,
@@ -122,6 +123,7 @@ class RiskManager:
                 decision=decision,
                 snapshot=snapshot,
                 open_positions=open_positions,
+                pending_sell_symbols=pending_sell_symbols or set(),
                 decision_id=decision_id,
             )
 
@@ -146,9 +148,13 @@ class RiskManager:
         decision: LLMDecision,
         snapshot: FeatureSnapshot,
         open_positions: dict[str, Position],
+        pending_sell_symbols: set[str],
         decision_id: int | None,
     ) -> RiskCheckResult:
         # Circuit breaker and entry window NEVER block closing an existing position!
+        norm_pending_sell = {normalize_symbol(s) for s in pending_sell_symbols}
+        if symbol in norm_pending_sell:
+            return RiskCheckResult(approved=False, reject_reason="pending_sell_order_in_progress")
         pos = open_positions.get(symbol)
         if pos is None:
             return RiskCheckResult(approved=False, reject_reason="no_open_position_to_sell")
@@ -203,6 +209,15 @@ class RiskManager:
         decision_id: int | None,
     ) -> RiskCheckResult:
         risk = self._strategy.risk
+
+        # Gate 1b: Defense-in-depth fallback watchlist trading block
+        if (
+            not self._strategy.screener.allow_fallback_trading
+            and snapshot.detection_source == "fallback"
+        ):
+            reason = "fallback_trading_disabled"
+            logger.info("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
 
         # Gate 2: Daily loss circuit breaker
         tripped, pnl_pct = self.is_circuit_breaker_tripped(

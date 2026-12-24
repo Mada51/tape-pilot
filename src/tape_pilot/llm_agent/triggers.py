@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from tape_pilot.config import StrategyConfig
 from tape_pilot.models.decision import TriggerEvent, TriggerType
 from tape_pilot.models.market import FeatureSnapshot
-from tape_pilot.models.order import Position
+from tape_pilot.models.order import Position, PositionState
 from tape_pilot.models.symbol import normalize_symbol
 
 logger = logging.getLogger(__name__)
@@ -25,6 +25,15 @@ class _SymbolTriggerState:
     last_position_review_at: datetime | None = None
     last_urgent_review_at: datetime | None = None
     prev_bid_total_3: int | None = None
+
+
+@dataclass(slots=True)
+class _SymbolTradeHistory:
+    """Intraday per-symbol trade entry/exit counts and last exit timestamp (survives watchlist churn)."""
+
+    entry_count: int = 0
+    exit_count: int = 0
+    last_exit_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -47,6 +56,7 @@ class TriggerEngine:
     def __init__(self, strategy: StrategyConfig) -> None:
         self._strategy = strategy
         self._states: dict[str, _SymbolTriggerState] = {}
+        self._trade_history: dict[str, _SymbolTradeHistory] = {}
 
     @property
     def strategy(self) -> StrategyConfig:
@@ -60,7 +70,7 @@ class TriggerEngine:
             self._states[norm] = _SymbolTriggerState(subscribed_at=ts)
 
     def unregister_symbol(self, symbol: str) -> None:
-        """Drop per-symbol trigger state when removed from watchlist."""
+        """Drop per-symbol trigger state when removed from watchlist (retains intraday trade history)."""
         self._states.pop(normalize_symbol(symbol), None)
 
     def reset_position_timers(self, symbol: str) -> None:
@@ -69,6 +79,46 @@ class TriggerEngine:
         if st is not None:
             st.last_position_review_at = None
             st.last_urgent_review_at = None
+
+    def record_position_opened(
+        self,
+        symbol: str,
+        *,
+        opened_at: datetime | None = None,
+    ) -> int:
+        """Record a completed position entry and return the symbol's current intraday reentry count."""
+        del opened_at
+        norm = normalize_symbol(symbol)
+        hist = self._trade_history.setdefault(norm, _SymbolTradeHistory())
+        hist.entry_count += 1
+        self.reset_position_timers(norm)
+        return max(0, hist.entry_count - 1)
+
+    def record_position_closed(
+        self,
+        symbol: str,
+        *,
+        closed_at: datetime | None = None,
+    ) -> int:
+        """Record any position exit to enforce post_exit_cooldown_sec and max_reentries_per_symbol."""
+        norm = normalize_symbol(symbol)
+        hist = self._trade_history.setdefault(norm, _SymbolTradeHistory())
+        hist.exit_count += 1
+        hist.last_exit_at = closed_at or datetime.now(UTC)
+        self.reset_position_timers(norm)
+        return hist.exit_count
+
+    def get_trade_reentry_count(self, symbol: str) -> int:
+        """Return intraday trade re-entry count (0 before/during 1st trade, 1 after 1st exit, etc.)."""
+        hist = self._trade_history.get(normalize_symbol(symbol))
+        if hist is None:
+            return 0
+        return max(0, max(hist.entry_count - 1, hist.exit_count))
+
+    def get_last_exit_at(self, symbol: str) -> datetime | None:
+        """Return the timestamp of the symbol's most recent position exit, if any."""
+        hist = self._trade_history.get(normalize_symbol(symbol))
+        return hist.last_exit_at if hist is not None else None
 
     def _get_or_init_state(self, snapshot: FeatureSnapshot, now: datetime) -> _SymbolTriggerState:
         norm = normalize_symbol(snapshot.symbol)
@@ -84,6 +134,7 @@ class TriggerEngine:
         snapshot: FeatureSnapshot,
         *,
         position: Position | None = None,
+        has_pending_sell: bool = False,
         now: datetime | None = None,
     ) -> TriggerEvaluation:
         """Evaluate whether a symbol snapshot should invoke the Stage-2 LLM."""
@@ -93,6 +144,10 @@ class TriggerEngine:
         prev_bid_3 = state.prev_bid_total_3
         current_bid_3 = snapshot.orderbook.bid_total_3
         try:
+            if has_pending_sell:
+                reason = "pending_sell_order_in_progress"
+                logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+                return TriggerEvaluation(triggered=False, block_reason=reason)
             if position is not None:
                 return self._evaluate_held_position(
                     snapshot=snapshot,
@@ -118,8 +173,37 @@ class TriggerEngine:
         ob = snapshot.orderbook
         flow = snapshot.trade_flow
         px = snapshot.price_context
+        norm = normalize_symbol(snapshot.symbol)
 
         # --- Entry Pre-Gates (any match skips LLM call + logs block reason) ---
+        if (
+            not self._strategy.screener.allow_fallback_trading
+            and snapshot.detection_source == "fallback"
+        ):
+            reason = "fallback_trading_disabled(detection_source=fallback)"
+            logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+            return TriggerEvaluation(triggered=False, block_reason=reason)
+
+        hist = self._trade_history.get(norm)
+        trade_reentries = self.get_trade_reentry_count(norm)
+        if hist is not None and hist.exit_count > cfg.max_reentries_per_symbol:
+            reason = (
+                f"max_reentries_reached(reentries={hist.exit_count - 1}>="
+                f"max={cfg.max_reentries_per_symbol})"
+            )
+            logger.info("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+            return TriggerEvaluation(triggered=False, block_reason=reason)
+
+        if hist is not None and hist.last_exit_at is not None:
+            since_exit = max(0.0, (now - hist.last_exit_at).total_seconds())
+            if since_exit < cfg.post_exit_cooldown_sec:
+                reason = (
+                    f"post_exit_cooldown(elapsed={since_exit:.1f}s<"
+                    f"{cfg.post_exit_cooldown_sec:.0f}s)"
+                )
+                logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+                return TriggerEvaluation(triggered=False, block_reason=reason)
+
         warmup_elapsed = max(0.0, (now - state.subscribed_at).total_seconds())
         if warmup_elapsed < cfg.warmup_seconds or flow.tick_count_10s < cfg.min_ticks_10s:
             reason = (
@@ -261,13 +345,20 @@ class TriggerEngine:
                 f"buy_ratio={flow.buy_vol_ratio_10s:.2f})"
             )
 
+        effective_reentry = max(snapshot.reentry_count, trade_reentries)
+        event_snapshot = (
+            snapshot.model_copy(update={"reentry_count": effective_reentry})
+            if effective_reentry != snapshot.reentry_count
+            else snapshot
+        )
+
         return TriggerEvaluation(
             triggered=True,
             event=TriggerEvent(
                 symbol=snapshot.symbol,
                 trigger_type=trigger_type,
                 reason=trigger_reason,
-                snapshot=snapshot,
+                snapshot=event_snapshot,
                 triggered_at=now,
             ),
             is_fast_track=is_fast_track,
@@ -287,15 +378,43 @@ class TriggerEngine:
         flow = snapshot.trade_flow
         px = snapshot.price_context
 
+        # Never fire LLM exit triggers while position is already CLOSING or CLOSED
+        if position.state != PositionState.OPEN:
+            reason = f"position_not_open(state={position.state.value})"
+            logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+            return TriggerEvaluation(triggered=False, block_reason=reason)
+
+        # Minimum hold grace period for ALL LLM exit triggers (0ms PositionMonitor TP/SL/Trailing stays active)
+        held_sec = max(0.0, (now - position.opened_at).total_seconds())
+        if held_sec < cfg.min_hold_sec_for_llm_exit:
+            reason = f"min_hold_grace(held={held_sec:.1f}s<{cfg.min_hold_sec_for_llm_exit:.0f}s)"
+            logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+            return TriggerEvaluation(triggered=False, block_reason=reason)
+
         # --- Urgent Held-Position Triggers (minimum 5s debounce) ---
         urgent_type: TriggerType | None = None
         urgent_reason = ""
 
-        if flow.buy_vol_ratio_10s <= cfg.urgent_sell_buy_ratio_threshold:
+        cur_px = float(px.last_price or ob.best_bid or 0)
+        in_loss = cur_px > 0 and position.unrealized_pnl_pct(cur_px) < 0.0
+        peak_dd_pct = position.drawdown_from_peak_pct(cur_px) if cur_px > 0 else 0.0
+        pulling_back_from_peak = (
+            cur_px > 0
+            and cur_px < position.high_water_mark
+            and peak_dd_pct >= cfg.urgent_sell_peak_drawdown_pct
+        )
+
+        if (
+            flow.buy_vol_ratio_10s <= cfg.urgent_sell_buy_ratio_threshold
+            and flow.ticks_per_sec_10s >= cfg.urgent_sell_min_tps_10s
+            and (in_loss or pulling_back_from_peak)
+        ):
             urgent_type = TriggerType.POSITION_SELL_SURGE
             urgent_reason = (
                 f"urgent_sell_surge(buy_ratio_10s={flow.buy_vol_ratio_10s:.2f}"
-                f"<={cfg.urgent_sell_buy_ratio_threshold})"
+                f"<={cfg.urgent_sell_buy_ratio_threshold}, "
+                f"tps={flow.ticks_per_sec_10s:.1f}>={cfg.urgent_sell_min_tps_10s}, "
+                f"pnl={position.unrealized_pnl_pct(cur_px):+.2f}%, dd=-{peak_dd_pct:.2f}%)"
             )
         elif px.vwap > 0 and px.vwap_deviation_pct < 0.0:
             urgent_type = TriggerType.POSITION_VWAP_BREAK
@@ -307,6 +426,16 @@ class TriggerEngine:
                 urgent_reason = (
                     f"urgent_bid_top3_drop({prev_bid_3}->{ob.bid_total_3}, -{drop_pct:.1f}%)"
                 )
+
+        effective_reentry = max(
+            snapshot.reentry_count,
+            self.get_trade_reentry_count(snapshot.symbol),
+        )
+        event_snapshot = (
+            snapshot.model_copy(update={"reentry_count": effective_reentry})
+            if effective_reentry != snapshot.reentry_count
+            else snapshot
+        )
 
         if urgent_type is not None:
             if state.last_urgent_review_at is not None:
@@ -327,7 +456,7 @@ class TriggerEngine:
                     symbol=snapshot.symbol,
                     trigger_type=urgent_type,
                     reason=urgent_reason,
-                    snapshot=snapshot,
+                    snapshot=event_snapshot,
                     triggered_at=now,
                 ),
             )
@@ -343,7 +472,7 @@ class TriggerEngine:
                     symbol=snapshot.symbol,
                     trigger_type=TriggerType.POSITION_PERIODIC,
                     reason=f"periodic_position_review(elapsed={since_review:.1f}s)",
-                    snapshot=snapshot,
+                    snapshot=event_snapshot,
                     triggered_at=now,
                 ),
             )

@@ -118,6 +118,7 @@ class ScreenerConfig(BaseModel):
     min_trading_value_krw: int = Field(default=10_000_000_000, ge=0)
     min_exec_strength: float = Field(default=110.0, ge=0.0)
     volume_spike_ratio: float = Field(default=2.0, ge=1.0)
+    allow_fallback_trading: bool = False
     fallback_watchlist: list[str] = Field(
         default_factory=lambda: ["005930", "000660", "035420", "035720", "005380"],
         min_length=1,
@@ -233,9 +234,14 @@ class TriggerConfig(BaseModel):
     fake_buy_ratio_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
     stale_elapsed_seconds: float = Field(default=180.0, gt=0.0)
     stale_from_high_1m_pct: float = Field(default=-1.0, le=0.0)
+    post_exit_cooldown_sec: float = Field(default=180.0, ge=0.0)
+    max_reentries_per_symbol: int = Field(default=2, ge=0)
+    min_hold_sec_for_llm_exit: float = Field(default=20.0, ge=0.0)
     position_review_interval_seconds: int = Field(default=20, ge=5)
     urgent_debounce_seconds: float = Field(default=5.0, ge=1.0)
     urgent_sell_buy_ratio_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+    urgent_sell_min_tps_10s: float = Field(default=2.0, ge=0.0)
+    urgent_sell_peak_drawdown_pct: float = Field(default=0.3, ge=0.0)
     urgent_bid_top3_drop_pct: float = Field(default=50.0, gt=0.0, le=100.0)
     presets: dict[PersonalityPreset, TriggerPresetConfig] = Field(
         default_factory=_default_trigger_presets

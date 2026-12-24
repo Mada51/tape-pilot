@@ -57,6 +57,9 @@ KIWOOM_CONDITION_EXCHANGE_KRX = "K"
 KIWOOM_TRADE_TYPE_LIMIT = "0"
 KIWOOM_TRADE_TYPE_MARKET = "3"
 
+# --- Kiwoom Trading Value Unit (ka10032 trde_prica & 0B FID 14 are in million KRW / 백만원) ---
+KIWOOM_MILLION_KRW_UNIT = 1_000_000
+
 # --- WebSocket FID Mappings (verify against docs/kiwoom_api_spec/) ---
 _ASK_PRICE_FIDS = ("41", "42", "43", "44", "45")
 _ASK_QTY_FIDS = ("61", "62", "63", "64", "65")
@@ -89,6 +92,12 @@ def parse_padded_int(value: Any, *, default: int = 0, absolute: bool = False) ->
         except ValueError:
             return default
     return abs(parsed) if absolute else parsed
+
+
+def parse_million_krw(value: Any, *, default: int = 0) -> int:
+    """Convert a Kiwoom million-KRW (백만원) value (e.g. ka10032 trde_prica, 0B FID 14) to KRW."""
+    millions = parse_padded_int(value, default=default, absolute=True)
+    return millions * KIWOOM_MILLION_KRW_UNIT
 
 
 def parse_padded_float(
@@ -356,7 +365,7 @@ def parse_ws_trade_tick(
         volume=volume,
         direction=direction,
         cum_volume=parse_padded_int(values.get("13"), absolute=True),
-        cum_trading_value=parse_padded_int(values.get("14"), absolute=True),
+        cum_trading_value=parse_million_krw(values.get("14")),
         exec_strength=parse_padded_float(values.get("228")),
         change_pct=parse_padded_float(values.get("12")),
         timestamp=now or datetime.now(UTC),
@@ -414,7 +423,12 @@ def parse_ws_fill(
     *,
     now: datetime | None = None,
 ) -> FillEvent | None:
-    """Parse Kiwoom WebSocket `00` (주문체결통보) payload into FillEvent."""
+    """Parse Kiwoom WebSocket `00` (주문체결통보) payload into FillEvent.
+
+    Kiwoom `00` provides incremental unit fill fields (`915` 단위체결량, `914` 단위체결가)
+    alongside cumulative fields (`911` 체결량, `910` 체결가). Prefer incremental unit fields
+    when present so split fills are never over-counted.
+    """
     symbol = normalize_symbol(str(values.get("9001") or item))
     ord_no = str(values.get("9203", "")).strip()
     if not symbol or not ord_no:
@@ -422,6 +436,13 @@ def parse_ws_fill(
 
     raw_side = str(values.get("907", "")).strip()
     side = OrderSide.BUY if raw_side in ("2", "매수", "+매수", "BUY") else OrderSide.SELL
+
+    unit_qty = parse_padded_int(values.get("915"), absolute=True)
+    cum_or_exec_qty = parse_padded_int(values.get("911"), absolute=True)
+    exec_qty = unit_qty if unit_qty > 0 else cum_or_exec_qty
+
+    unit_price = parse_signed_price(values.get("914"))
+    exec_price = unit_price if unit_price > 0 else parse_signed_price(values.get("910"))
 
     return FillEvent(
         kiwoom_ord_no=ord_no,
@@ -432,8 +453,8 @@ def parse_ws_fill(
         order_qty=parse_padded_int(values.get("900"), absolute=True),
         order_price=parse_signed_price(values.get("901")),
         unfilled_qty=parse_padded_int(values.get("902"), absolute=True),
-        exec_price=parse_signed_price(values.get("910")),
-        exec_qty=parse_padded_int(values.get("911"), absolute=True),
+        exec_price=exec_price,
+        exec_qty=exec_qty,
         timestamp=now or datetime.now(UTC),
     )
 

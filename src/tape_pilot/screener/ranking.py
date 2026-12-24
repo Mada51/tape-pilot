@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from tape_pilot.config import ScreenerConfig
 from tape_pilot.kiwoom.schemas import (
     TR_RANKING_TRADING_VALUE,
+    parse_million_krw,
     parse_padded_float,
     parse_padded_int,
 )
@@ -94,10 +95,12 @@ class RankingRestScreener(ScreenerProvider):
             ):
                 continue
 
-            trading_val = parse_padded_int(
-                row.get("trde_prica", row.get("acml_tr_pbmn", 0)),
-                absolute=True,
-            )
+            # Kiwoom ka10032 `trde_prica` is denominated in million KRW (백만원); convert to KRW.
+            raw_trde_prica = row.get("trde_prica")
+            if raw_trde_prica not in (None, ""):
+                trading_val = parse_million_krw(raw_trde_prica)
+            else:
+                trading_val = parse_padded_int(row.get("acml_tr_pbmn", 0), absolute=True)
             if trading_val > 0 and trading_val < self._config.min_trading_value_krw:
                 continue
 

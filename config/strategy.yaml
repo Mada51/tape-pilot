@@ -38,6 +38,7 @@ screener:
   min_trading_value_krw: 10000000000     # 최소 거래대금 100억원
   min_exec_strength: 110.0               # 최소 체결강도 (%)
   volume_spike_ratio: 2.0                # 직전 대비 거래량 급증 배수
+  allow_fallback_trading: false          # fallback_watchlist 전환 시 시세 모니터링만 수행하고 신규 매수는 차단
   # 조건식 조회 실패 또는 모의투자 서버 순위 TR 실패/빈 응답 시 자동 전환할 수동 종목 리스트
   fallback_watchlist:
     - "005930"  # 삼성전자
@@ -72,10 +73,15 @@ triggers:
   fake_buy_ratio_threshold: 0.55         # 허매수 설거지 의심: 10초 매수체결 비중 하한
   stale_elapsed_seconds: 180.0           # 편입 후 경과 시간 초과 기준 (초)
   stale_from_high_1m_pct: -1.0           # 편입 경과 시 1분 고가 대비 하락 차단 기준 (%)
+  post_exit_cooldown_sec: 180.0          # 청산(익절/손절/LLM) 직후 종목별 재진입 금지 쿨다운 (초)
+  max_reentries_per_symbol: 2            # 종목당 일일 최대 재진입 횟수 (초회 진입 + 최대 2회 재진입)
   # 보유 종목 재평가 트리거
+  min_hold_sec_for_llm_exit: 20.0        # 진입 후 최소 보유 유예시간 (초; 0ms HARD_SL/TP/TRAILING은 즉시 작동)
   position_review_interval_seconds: 20   # 보유 종목 정기 재평가 간격 (초)
   urgent_debounce_seconds: 5.0           # 보유 종목 긴급 재평가 최소 디바운스 (초)
   urgent_sell_buy_ratio_threshold: 0.35  # 긴급: 10초 매수체결 비중 급락 기준
+  urgent_sell_min_tps_10s: 2.0           # 긴급 매도폭탄(SELL_SURGE) 최소 10초 초당 체결건수
+  urgent_sell_peak_drawdown_pct: 0.3     # 긴급 매도폭탄(SELL_SURGE) 고점 대비 최소 하락률 (손실 미진입 시)
   urgent_bid_top3_drop_pct: 50.0         # 긴급: 매수 1~3호가 잔량 직전 대비 급감 기준 (%)
   # 성향 프리셋별 진입 발동 임계값 & 쿨다운
   presets:

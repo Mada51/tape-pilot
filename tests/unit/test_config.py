@@ -98,8 +98,13 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.llm.timeout_seconds == pytest.approx(5.0)
     assert strategy.active_trigger_preset.entry_cooldown_seconds == 20
     assert strategy.triggers.for_preset(PersonalityPreset.NEUTRAL).entry_cooldown_seconds == 30
+    assert strategy.triggers.post_exit_cooldown_sec == pytest.approx(180.0)
+    assert strategy.triggers.max_reentries_per_symbol == 2
+    assert strategy.triggers.min_hold_sec_for_llm_exit == pytest.approx(20.0)
+    assert strategy.triggers.urgent_sell_min_tps_10s == pytest.approx(2.0)
 
     assert strategy.screener.mode.value == "condition"
+    assert strategy.screener.allow_fallback_trading is False
     assert len(strategy.screener.conditions) >= 1
     assert strategy.screener.conditions[0].name == "TAPE_EARLY_BREAK"
     assert strategy.screener.conditions[0].start_time == time(9, 2)

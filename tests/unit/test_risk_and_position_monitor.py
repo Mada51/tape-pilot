@@ -273,3 +273,49 @@ def test_position_monitor_closing_state_prevents_double_sell_and_recovers_on_rev
     assert eod_intents[0].close_reason == CloseReason.EOD_CLOSE
     assert eod_intents[0].order_type == OrderType.MARKET
     assert pos.state == PositionState.CLOSING
+
+
+def test_risk_manager_blocks_pending_sell_and_fallback_buys() -> None:
+    strategy = StrategyConfig(preset=PersonalityPreset.AGGRESSIVE)
+    rm = RiskManager(strategy)
+    monitor = PositionMonitor(strategy)
+    monitor.open_position(symbol="005380", quantity=10, entry_avg_price=200_000.0)
+
+    # Fallback detection_source BUY rejected in RiskManager defense-in-depth when allow_fallback_trading=False
+    fb_snap = _snapshot(symbol="005930").model_copy(update={"detection_source": "fallback"})
+    r_fb = rm.evaluate_decision(
+        decision=_buy_decision(confidence=0.90),
+        snapshot=fb_snap,
+        available_cash_krw=10_000_000,
+        total_equity_krw=10_000_000,
+        daily_realized_pnl_krw=0.0,
+        open_positions={},
+        now_kst=time(10, 0),
+    )
+    assert r_fb.approved is False
+    assert r_fb.reject_reason == "fallback_trading_disabled"
+
+    # SELL rejected when symbol already has an active pending sell order
+    sell_dec = LLMDecision(
+        action=ActionType.SELL,
+        confidence=0.85,
+        order_type=OrderType.MARKET,
+        limit_price=0,
+        allocation_pct=1.0,
+        take_profit_pct=1.5,
+        stop_loss_pct=0.8,
+        reason="중복 매도 차단 검증",
+    )
+    r_sell = rm.evaluate_decision(
+        decision=sell_dec,
+        snapshot=_snapshot(symbol="005380", best_bid=199_500, best_ask=199_600, last_price=199_500),
+        available_cash_krw=10_000_000,
+        total_equity_krw=10_000_000,
+        daily_realized_pnl_krw=0.0,
+        open_positions=monitor.positions,
+        pending_sell_symbols={"A005380"},
+        now_kst=time(10, 5),
+    )
+    assert r_sell.approved is False
+    assert r_sell.reject_reason == "pending_sell_order_in_progress"
+

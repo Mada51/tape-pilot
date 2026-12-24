@@ -63,23 +63,30 @@ class LLMDecisionAgent:
         snapshot: FeatureSnapshot,
         *,
         position: Position | None = None,
+        has_pending_sell: bool = False,
         available_cash_krw: int = 0,
         now: datetime | None = None,
     ) -> AgentEvaluation:
         """Run Stage-1 trigger; if fired, acquire Semaphore and invoke Stage-2 LLM."""
-        trig_eval = self._trigger_engine.evaluate(snapshot, position=position, now=now)
+        trig_eval = self._trigger_engine.evaluate(
+            snapshot,
+            position=position,
+            has_pending_sell=has_pending_sell,
+            now=now,
+        )
         if not trig_eval.triggered or trig_eval.event is None:
             return AgentEvaluation(trigger=trig_eval)
 
+        event_snap = trig_eval.event.snapshot
         ctx = serialize_decision_context(
-            snapshot,
+            event_snap,
             trigger_event=trig_eval.event,
             position=position,
             available_cash_krw=available_cash_krw,
             now=now,
         )
         payload_json = serialize_decision_json(
-            snapshot,
+            event_snap,
             trigger_event=trig_eval.event,
             position=position,
             available_cash_krw=available_cash_krw,

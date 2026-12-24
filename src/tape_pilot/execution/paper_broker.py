@@ -86,6 +86,14 @@ class ReplayPaperBroker(BaseBroker):
             if o.side == OrderSide.BUY and o.status == OrderStatus.SUBMITTED
         }
 
+    @property
+    def pending_sell_symbols(self) -> set[str]:
+        return {
+            o.symbol
+            for o in self._resting_limit_orders.values()
+            if o.side == OrderSide.SELL and o.status == OrderStatus.SUBMITTED
+        }
+
     def get_positions(self) -> dict[str, Position]:
         return self._position_monitor.positions
 
@@ -130,6 +138,10 @@ class ReplayPaperBroker(BaseBroker):
         """Submit and immediately match (or rest if unfilled LIMIT) a simulated KRX order."""
         ts = now or datetime.now(UTC)
         sym = normalize_symbol(intent.symbol)
+        if intent.side == OrderSide.SELL and sym in self.pending_sell_symbols:
+            raise ValueError(
+                f"[{sym}] Duplicate SELL rejected while resting sell order is already active"
+            )
         order_id = f"sim_{uuid.uuid4().hex[:10]}"
         broker_no = f"PAPER-{uuid.uuid4().hex[:8].upper()}"
 
