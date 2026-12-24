@@ -19,8 +19,11 @@ from tape_pilot.kiwoom.exceptions import (
 from tape_pilot.kiwoom.rate_limiter import PriorityTokenBucketLimiter, RequestPriority
 from tape_pilot.kiwoom.schemas import (
     PATH_ACCOUNT,
+    PATH_MRKCOND,
     PATH_ORDER,
     PATH_RANKING,
+    PATH_SECT,
+    PATH_STKINFO,
     TR_ACCOUNT_DEPOSIT,
     TR_ACCOUNT_HOLDINGS,
     TR_ORDER_AMEND,
@@ -28,7 +31,12 @@ from tape_pilot.kiwoom.schemas import (
     TR_ORDER_CANCEL,
     TR_ORDER_SELL,
     TR_ORDERABLE_CASH,
+    TR_PROGRAM_STATUS,
     TR_RANKING_TRADING_VALUE,
+    TR_SECTOR_INDEX,
+    TR_SECTOR_PROGRAM,
+    TR_STOCK_BASIC_INFO,
+    TR_SYMBOL_PROGRAM_TREND,
     OrderResponse,
     build_account_deposit_payload,
     build_account_holdings_payload,
@@ -36,6 +44,11 @@ from tape_pilot.kiwoom.schemas import (
     build_cancel_order_payload,
     build_orderable_cash_payload,
     build_place_order_payload,
+    build_program_status_payload,
+    build_sector_index_payload,
+    build_sector_program_payload,
+    build_stock_basic_info_payload,
+    build_symbol_program_trend_payload,
     build_trading_value_ranking_payload,
     is_success_return_code,
     parse_account_summary,
@@ -392,5 +405,75 @@ class KiwoomRESTClient:
                 mang_stk_incls=mang_stk_incls,
                 stex_tp=stex_tp,
             ),
+            priority=RequestPriority.LOW,
+        )
+
+    async def get_sector_index(
+        self,
+        *,
+        mrkt_tp: str = "2",
+        inds_cd: str = "201",
+    ) -> dict[str, Any]:
+        """Query sector/market index snapshot (TR: ka20001; default KOSPI200)."""
+        return await self.request(
+            api_id=TR_SECTOR_INDEX,
+            path=PATH_SECT,
+            payload=build_sector_index_payload(mrkt_tp=mrkt_tp, inds_cd=inds_cd),
+            priority=RequestPriority.LOW,
+        )
+
+    async def get_stock_basic_info(self, *, symbol: str) -> dict[str, Any]:
+        """Query stock basic info / current quote (TR: ka10001; used for proxy ETF fallback)."""
+        return await self.request(
+            api_id=TR_STOCK_BASIC_INFO,
+            path=PATH_STKINFO,
+            payload=build_stock_basic_info_payload(symbol=symbol),
+            priority=RequestPriority.LOW,
+        )
+
+    async def get_symbol_program_trend(
+        self,
+        *,
+        symbol: str,
+        date: str,
+        amt_qty_tp: str = "1",
+    ) -> dict[str, Any]:
+        """Query per-symbol intraday program trading trend (TR: ka90008)."""
+        return await self.request(
+            api_id=TR_SYMBOL_PROGRAM_TREND,
+            path=PATH_MRKCOND,
+            payload=build_symbol_program_trend_payload(
+                symbol=symbol,
+                date=date,
+                amt_qty_tp=amt_qty_tp,
+            ),
+            priority=RequestPriority.LOW,
+        )
+
+    async def get_program_trading_status(
+        self,
+        *,
+        date: str,
+        mrkt_tp: str = "P00101",
+        stex_tp: str = "1",
+    ) -> dict[str, Any]:
+        """Query market-wide per-symbol program trading status (TR: ka90004)."""
+        return await self.request(
+            api_id=TR_PROGRAM_STATUS,
+            path=PATH_STKINFO,
+            payload=build_program_status_payload(
+                date=date,
+                mrkt_tp=mrkt_tp,
+                stex_tp=stex_tp,
+            ),
+            priority=RequestPriority.LOW,
+        )
+
+    async def get_sector_program_flow(self, *, symbol: str) -> dict[str, Any]:
+        """Query sector/stock arbitrage & non-arbitrage program flow (TR: ka10010)."""
+        return await self.request(
+            api_id=TR_SECTOR_PROGRAM,
+            path=PATH_SECT,
+            payload=build_sector_program_payload(symbol=symbol),
             priority=RequestPriority.LOW,
         )

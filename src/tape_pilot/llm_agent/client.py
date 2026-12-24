@@ -518,7 +518,8 @@ class MockLLMClient(BaseLLMProvider):
                 return nxt, usage
             return nxt.model_dump_json(), usage
 
-        ctx = json.loads(user_payload_json)
+        first_line = user_payload_json.splitlines()[0] if user_payload_json else "{}"
+        ctx = json.loads(first_line)
         decision = self._responder(ctx)
         return decision.model_dump_json(), usage
 

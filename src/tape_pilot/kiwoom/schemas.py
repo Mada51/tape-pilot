@@ -30,6 +30,9 @@ PATH_OAUTH_TOKEN = "/oauth2/token"
 PATH_ORDER = "/api/dostk/ordr"
 PATH_ACCOUNT = "/api/dostk/acnt"
 PATH_RANKING = "/api/dostk/rkinfo"
+PATH_SECT = "/api/dostk/sect"
+PATH_STKINFO = "/api/dostk/stkinfo"
+PATH_MRKCOND = "/api/dostk/mrkcond"
 
 # --- REST TR Codes (`api-id` header) ---
 TR_ORDER_BUY = "kt10000"
@@ -40,6 +43,11 @@ TR_ACCOUNT_DEPOSIT = "kt00001"
 TR_ORDERABLE_CASH = "kt00010"
 TR_ACCOUNT_HOLDINGS = "kt00018"
 TR_RANKING_TRADING_VALUE = "ka10032"
+TR_STOCK_BASIC_INFO = "ka10001"
+TR_SECTOR_PROGRAM = "ka10010"
+TR_SECTOR_INDEX = "ka20001"
+TR_PROGRAM_STATUS = "ka90004"
+TR_SYMBOL_PROGRAM_TREND = "ka90008"
 
 # --- WebSocket Real-time TR Types ---
 WS_TR_TRADE = "0B"  # 주식체결
@@ -97,6 +105,12 @@ def parse_padded_int(value: Any, *, default: int = 0, absolute: bool = False) ->
 def parse_million_krw(value: Any, *, default: int = 0) -> int:
     """Convert a Kiwoom million-KRW (백만원) value (e.g. ka10032 trde_prica, 0B FID 14) to KRW."""
     millions = parse_padded_int(value, default=default, absolute=True)
+    return millions * KIWOOM_MILLION_KRW_UNIT
+
+
+def parse_signed_million_krw(value: Any, *, default: int = 0) -> int:
+    """Convert a signed Kiwoom million-KRW (백만원) value (e.g. program net buy) to signed KRW."""
+    millions = parse_padded_int(value, default=default, absolute=False)
     return millions * KIWOOM_MILLION_KRW_UNIT
 
 
@@ -271,6 +285,56 @@ def build_trading_value_ranking_payload(
         "mang_stk_incls": mang_stk_incls,
         "stex_tp": stex_tp,
     }
+
+
+def build_sector_index_payload(
+    *,
+    mrkt_tp: str = "2",
+    inds_cd: str = "201",
+) -> dict[str, str]:
+    """Build request JSON for ka20001 (sector/market index snapshot; default KOSPI200)."""
+    return {
+        "mrkt_tp": str(mrkt_tp).strip(),
+        "inds_cd": str(inds_cd).strip(),
+    }
+
+
+def build_stock_basic_info_payload(*, symbol: str) -> dict[str, str]:
+    """Build request JSON for ka10001 (stock basic info / proxy ETF quote)."""
+    return {"stk_cd": normalize_symbol(symbol)}
+
+
+def build_symbol_program_trend_payload(
+    *,
+    symbol: str,
+    date: str,
+    amt_qty_tp: str = "1",
+) -> dict[str, str]:
+    """Build request JSON for ka90008 (per-symbol intraday program trading trend; amt_qty_tp=1 금액)."""
+    return {
+        "amt_qty_tp": str(amt_qty_tp).strip(),
+        "stk_cd": normalize_symbol(symbol),
+        "date": str(date).strip(),
+    }
+
+
+def build_program_status_payload(
+    *,
+    date: str,
+    mrkt_tp: str = "P00101",
+    stex_tp: str = "1",
+) -> dict[str, str]:
+    """Build request JSON for ka90004 (market-wide per-symbol program trading status)."""
+    return {
+        "dt": str(date).strip(),
+        "mrkt_tp": str(mrkt_tp).strip(),
+        "stex_tp": str(stex_tp).strip(),
+    }
+
+
+def build_sector_program_payload(*, symbol: str) -> dict[str, str]:
+    """Build request JSON for ka10010 (arbitrage / non-arbitrage program trading flow)."""
+    return {"stk_cd": normalize_symbol(symbol)}
 
 
 def parse_order_response(data: dict[str, Any]) -> OrderResponse:

@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from tape_pilot.config import StrategyConfig
 from tape_pilot.models.decision import ActionType, LLMDecision, OrderType, TriggerType
 from tape_pilot.models.krx_tick import round_to_tick
-from tape_pilot.models.market import ExchangeType, FeatureSnapshot
+from tape_pilot.models.market import ExchangeType, FeatureSnapshot, MarketRegimeState
 from tape_pilot.models.order import (
     CloseReason,
     OrderIntent,
@@ -254,6 +254,19 @@ class RiskManager:
             and snapshot.detection_source == "fallback"
         ):
             reason = "fallback_trading_disabled"
+            logger.info("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
+
+        # Gate 1c: Defense-in-depth broad-market RISK_OFF block (never blocks SELL)
+        if (
+            self._strategy.market_regime.enabled
+            and snapshot.market_regime is not None
+            and not snapshot.market_regime.is_stale
+            and snapshot.market_regime.regime == MarketRegimeState.RISK_OFF
+        ):
+            chg5 = snapshot.market_regime.regime_5m_change_pct
+            chg5_str = f"{chg5:+.2f}%" if chg5 is not None else "n/a"
+            reason = f"market_regime_risk_off(5m={chg5_str})"
             logger.info("[%s] Risk rejected: %s", symbol, reason)
             return RiskCheckResult(approved=False, reject_reason=reason)
 

@@ -85,6 +85,48 @@ async def test_run_probe_executes_5_steps_and_masks_all_secrets() -> None:
                     ],
                 },
             )
+        if api_id == "ka20001":
+            return httpx.Response(
+                200,
+                json={
+                    "return_code": 0,
+                    "cur_prc": "+352.40",
+                    "flu_rt": "+0.45",
+                    "inds_cur_prc_tm": [{"tm_n": "093000", "cur_prc_n": "+351.00"}],
+                },
+            )
+        if api_id == "ka10001":
+            return httpx.Response(
+                200,
+                json={"return_code": 0, "stk_cd": "069500", "cur_prc": "+36100", "flu_rt": "+0.40"},
+            )
+        if api_id == "ka90008":
+            return httpx.Response(
+                200,
+                json={
+                    "return_code": 0,
+                    "stk_tm_prm_trde_trnsn": [
+                        {"tm": "093500", "prm_netprps_amt": "+1500", "prm_netprps_amt_irds": "+200"}
+                    ],
+                },
+            )
+        if api_id == "ka90004":
+            return httpx.Response(
+                200,
+                json={
+                    "return_code": 0,
+                    "stk_prm_trde_prst": [{"stk_cd": "005930", "netprps_prica": "+1500"}],
+                },
+            )
+        if api_id == "ka10010":
+            return httpx.Response(
+                200,
+                json={
+                    "return_code": 0,
+                    "dfrt_trst_netprps_amt": "+300",
+                    "ndiffpro_trst_netprps_amt": "+1200",
+                },
+            )
         raise AssertionError(f"Unexpected api-id: {api_id}")
 
     raw_ping = '{"trnm": "PING", "seq": 1}'
@@ -158,6 +200,11 @@ async def test_run_probe_executes_5_steps_and_masks_all_secrets() -> None:
         )
 
     assert result["token_ok"] is True
+    assert result["step4b_ka20001"]["response"]["return_code"] == 0
+    assert result["step4b_ka10001"]["response"]["return_code"] == 0
+    assert result["step4c_ka90008"]["response"]["return_code"] == 0
+    assert result["step4c_ka90004"]["response"]["return_code"] == 0
+    assert result["step4c_ka10010"]["response"]["return_code"] == 0
     assert result["step5_ws"]["login_ok"] is True
     assert result["step5_ws"]["condition_found"] is True
     assert result["step5_ws"]["condition_seq"] == "3"

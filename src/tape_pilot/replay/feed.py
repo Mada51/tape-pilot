@@ -20,25 +20,32 @@ from tape_pilot.kiwoom.schemas import (
 from tape_pilot.models.market import (
     ConditionAction,
     ConditionEvent,
+    MarketRegimeSnapshot,
     OrderbookSnapshot,
+    ProgramSupplySnapshot,
     TradeTick,
 )
 from tape_pilot.models.symbol import normalize_symbol
+
+REPLAY_EVENT_REGIME = "REGIME"
+REPLAY_EVENT_SUPPLY = "SUPPLY"
 
 
 @dataclass(slots=True)
 class ReplayItem:
     """Single chronological event loaded from a replay JSONL file."""
 
-    kind: str  # "02" | "0B" | "0D"
+    kind: str  # "02" | "0B" | "0D" | "REGIME" | "SUPPLY"
     timestamp: datetime
     condition: ConditionEvent | None = None
     trade: TradeTick | None = None
     orderbook: OrderbookSnapshot | None = None
+    regime: MarketRegimeSnapshot | None = None
+    supply: ProgramSupplySnapshot | None = None
 
 
 def parse_replay_line(raw_line: str) -> ReplayItem | None:
-    """Parse one JSONL record (supporting raw Kiwoom 0B/0D/02 frames and TickRecorder output)."""
+    """Parse one JSONL record (supporting 0B/0D/02 frames and REGIME/SUPPLY snapshots)."""
     stripped = raw_line.strip()
     if not stripped:
         return None
@@ -90,6 +97,42 @@ def parse_replay_line(raw_line: str) -> ReplayItem | None:
             return None
         return ReplayItem(kind=WS_TR_ORDERBOOK, timestamp=ob.timestamp, orderbook=ob)
 
+    if ev_type == REPLAY_EVENT_REGIME:
+        payload = (
+            obj["normalized"]
+            if isinstance(obj.get("normalized"), dict)
+            else obj["values"]
+            if isinstance(obj.get("values"), dict)
+            else obj
+        )
+        snap_data = dict(payload)
+        snap_data.setdefault("updated_at", ts.isoformat())
+        regime_snap = MarketRegimeSnapshot.model_validate(snap_data)
+        return ReplayItem(
+            kind=REPLAY_EVENT_REGIME,
+            timestamp=regime_snap.updated_at or ts,
+            regime=regime_snap,
+        )
+
+    if ev_type == REPLAY_EVENT_SUPPLY:
+        payload = (
+            obj["normalized"]
+            if isinstance(obj.get("normalized"), dict)
+            else obj["values"]
+            if isinstance(obj.get("values"), dict)
+            else obj
+        )
+        snap_data = dict(payload)
+        if not snap_data.get("symbol") and item:
+            snap_data["symbol"] = normalize_symbol(item)
+        snap_data.setdefault("updated_at", ts.isoformat())
+        supply_snap = ProgramSupplySnapshot.model_validate(snap_data)
+        return ReplayItem(
+            kind=REPLAY_EVENT_SUPPLY,
+            timestamp=supply_snap.updated_at or ts,
+            supply=supply_snap,
+        )
+
     return None
 
 
@@ -123,6 +166,8 @@ class ReplayFeed:
         on_condition: Callable[[ConditionEvent], Awaitable[None]],
         on_orderbook: Callable[[OrderbookSnapshot], Awaitable[None]],
         on_trade: Callable[[TradeTick], Awaitable[None]],
+        on_regime: Callable[[MarketRegimeSnapshot], Awaitable[None]] | None = None,
+        on_supply: Callable[[ProgramSupplySnapshot], Awaitable[None]] | None = None,
         stop_event: asyncio.Event | None = None,
     ) -> int:
         """Stream all loaded replay events chronologically at configured speed."""
@@ -144,6 +189,10 @@ class ReplayFeed:
                 await on_orderbook(item.orderbook)
             elif item.kind == WS_TR_TRADE and item.trade is not None:
                 await on_trade(item.trade)
+            elif item.kind == REPLAY_EVENT_REGIME and item.regime is not None and on_regime is not None:
+                await on_regime(item.regime)
+            elif item.kind == REPLAY_EVENT_SUPPLY and item.supply is not None and on_supply is not None:
+                await on_supply(item.supply)
 
             prev_ts = item.timestamp
             processed += 1

@@ -7,12 +7,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from tape_pilot.models.market import OrderbookSnapshot, TradeTick
+from tape_pilot.models.market import (
+    MarketRegimeSnapshot,
+    OrderbookSnapshot,
+    ProgramSupplySnapshot,
+    TradeTick,
+)
 from tape_pilot.models.symbol import normalize_symbol
 
 
 class TickRecorder:
-    """Records raw 0B (trade) and 0D (orderbook) WS packets to JSONL for offline replay."""
+    """Records raw 0B/0D WS packets plus regime and supply snapshots to JSONL for offline replay."""
 
     def __init__(
         self,
@@ -87,6 +92,30 @@ class TickRecorder:
                 "type": "0D",
                 "item": orderbook.symbol,
                 "normalized": orderbook.model_dump(mode="json"),
+            }
+        )
+
+    def record_regime(self, snapshot: MarketRegimeSnapshot) -> None:
+        """Record a MarketRegimeSnapshot in JSONL format for exact offline replay."""
+        ts = snapshot.updated_at or datetime.now(UTC)
+        self._write_record(
+            {
+                "ts": ts.isoformat(),
+                "type": "REGIME",
+                "item": snapshot.source,
+                "normalized": snapshot.model_dump(mode="json"),
+            }
+        )
+
+    def record_supply(self, snapshot: ProgramSupplySnapshot) -> None:
+        """Record a per-symbol ProgramSupplySnapshot in JSONL format for exact offline replay."""
+        ts = snapshot.updated_at or datetime.now(UTC)
+        self._write_record(
+            {
+                "ts": ts.isoformat(),
+                "type": "SUPPLY",
+                "item": normalize_symbol(snapshot.symbol),
+                "normalized": snapshot.model_dump(mode="json"),
             }
         )
 

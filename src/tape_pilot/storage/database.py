@@ -31,7 +31,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         completion_tokens INTEGER,
         is_fallback INTEGER NOT NULL DEFAULT 0,
         risk_approved INTEGER NOT NULL DEFAULT 0,
-        risk_reject_reason TEXT
+        risk_reject_reason TEXT,
+        context_json TEXT
     )
     """,
     """
@@ -86,6 +87,22 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         closed_at TEXT
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS blocked_signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        detection_source TEXT NOT NULL DEFAULT '',
+        block_key TEXT NOT NULL,
+        block_reason TEXT NOT NULL,
+        last_price INTEGER NOT NULL DEFAULT 0,
+        vwap_gap_pct REAL,
+        buy_ratio_10s REAL,
+        exec_strength_10s REAL,
+        context_json TEXT
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_decisions_created ON llm_decisions(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_decisions_symbol ON llm_decisions(symbol)",
     "CREATE INDEX IF NOT EXISTS idx_orders_symbol ON orders(symbol)",
@@ -93,6 +110,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_fills_filled_at ON fills(filled_at)",
     "CREATE INDEX IF NOT EXISTS idx_positions_opened_at ON positions(opened_at)",
     "CREATE INDEX IF NOT EXISTS idx_positions_source ON positions(detection_source)",
+    "CREATE INDEX IF NOT EXISTS idx_blocked_signals_created ON blocked_signals(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_blocked_signals_symbol_key ON blocked_signals(symbol, block_key)",
 )
 
 
@@ -115,7 +134,7 @@ class Database:
         return self._conn
 
     async def connect(self) -> None:
-        """Open SQLite connection with WAL mode, foreign_keys=ON, and initialize schema."""
+        """Open SQLite connection with WAL mode, foreign_keys=ON, and initialize/migrate schema."""
         if self._conn is not None:
             return
         if str(self._db_path) != ":memory:":
@@ -133,9 +152,18 @@ class Database:
             async with self.transaction() as tx:
                 for ddl in _SCHEMA_STATEMENTS:
                     await tx.execute(ddl)
+                await self._apply_migrations(tx)
         except BaseException:
             await self.close()
             raise
+
+    @staticmethod
+    async def _apply_migrations(tx: aiosqlite.Connection) -> None:
+        """Apply idempotent backward-compatible column migrations to pre-existing DB files."""
+        cursor = await tx.execute("PRAGMA table_info(llm_decisions)")
+        cols = {str(row["name"]) for row in await cursor.fetchall()}
+        if "context_json" not in cols:
+            await tx.execute("ALTER TABLE llm_decisions ADD COLUMN context_json TEXT")
 
     async def close(self, *, timeout_seconds: float = 5.0) -> None:
         """Close SQLite connection and guarantee the aiosqlite worker thread exits."""

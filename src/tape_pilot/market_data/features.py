@@ -6,14 +6,17 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from tape_pilot.config import MarketDataConfig
+from tape_pilot.market_data.candles import SymbolCandleAggregator
 from tape_pilot.market_data.ring_buffer import SymbolMarketBuffer
 from tape_pilot.models.market import (
     FeatureSnapshot,
+    MarketRegimeSnapshot,
     OrderbookFeatures,
     OrderbookLevel,
     OrderbookSnapshot,
     OrderbookWall,
     PriceContextFeatures,
+    ProgramSupplySnapshot,
     TradeFlowFeatures,
     TradeTick,
 )
@@ -23,6 +26,8 @@ from tape_pilot.screener.base import WatchlistMetadata
 MAX_BID_ASK_RATIO = 10.0
 
 MetadataProvider = Callable[[str], WatchlistMetadata | None]
+RegimeProvider = Callable[[datetime], MarketRegimeSnapshot | None]
+SupplyProvider = Callable[[str, datetime], ProgramSupplySnapshot | None]
 
 
 def detect_orderbook_wall(
@@ -108,17 +113,22 @@ def compute_orderbook_features(
 
 
 class MarketDataEngine:
-    """Aggregates real-time 0B trades & 0D orderbooks into per-symbol FeatureSnapshots."""
+    """Aggregates real-time 0B trades, 0D orderbooks, local 1m/3m candles, and cached regime/supply."""
 
     def __init__(
         self,
         config: MarketDataConfig | None = None,
         *,
         metadata_provider: MetadataProvider | None = None,
+        regime_provider: RegimeProvider | None = None,
+        supply_provider: SupplyProvider | None = None,
     ) -> None:
         self._config = config or MarketDataConfig()
         self._metadata_provider = metadata_provider
+        self._regime_provider = regime_provider
+        self._supply_provider = supply_provider
         self._buffers: dict[str, SymbolMarketBuffer] = {}
+        self._candles: dict[str, SymbolCandleAggregator] = {}
         self._latest_snapshots: dict[str, FeatureSnapshot] = {}
 
     def _get_or_create_buffer(self, symbol: str) -> SymbolMarketBuffer:
@@ -135,18 +145,38 @@ class MarketDataEngine:
             self._buffers[norm] = buf
         return buf
 
+    def _get_or_create_candles(self, symbol: str) -> SymbolCandleAggregator:
+        norm = normalize_symbol(symbol)
+        agg = self._candles.get(norm)
+        if agg is None:
+            agg = SymbolCandleAggregator(
+                norm,
+                max_1m_candles=self._config.max_1m_candles,
+                max_3m_candles=self._config.max_3m_candles,
+                recent_3m_high_lookback=self._config.recent_3m_high_lookback,
+                ema_fast_period=self._config.ema_fast_period,
+                ema_slow_period=self._config.ema_slow_period,
+            )
+            self._candles[norm] = agg
+        return agg
+
     def get_buffer(self, symbol: str) -> SymbolMarketBuffer | None:
         return self._buffers.get(normalize_symbol(symbol))
+
+    def get_candle_aggregator(self, symbol: str) -> SymbolCandleAggregator | None:
+        return self._candles.get(normalize_symbol(symbol))
 
     def remove_symbol(self, symbol: str) -> None:
         norm = normalize_symbol(symbol)
         self._buffers.pop(norm, None)
+        self._candles.pop(norm, None)
         self._latest_snapshots.pop(norm, None)
 
     def on_trade(self, tick: TradeTick) -> FeatureSnapshot:
-        """Ingest a 0B TradeTick synchronously and return updated FeatureSnapshot."""
+        """Ingest a 0B TradeTick synchronously (0ms) and return updated FeatureSnapshot."""
         buf = self._get_or_create_buffer(tick.symbol)
         buf.add_trade(tick)
+        self._get_or_create_candles(buf.symbol).add_trade(tick)
         snapshot = self._build_snapshot(buf, now=tick.timestamp)
         self._latest_snapshots[buf.symbol] = snapshot
         return snapshot
@@ -283,6 +313,17 @@ class MarketDataEngine:
             breakdown_1m_low=breakdown_1m_low,
         )
 
+        candle_agg = self._candles.get(buf.symbol)
+        candle_features = (
+            candle_agg.compute_features(last_price=last_price)
+            if candle_agg is not None
+            else self._get_or_create_candles(buf.symbol).compute_features(last_price=last_price)
+        )
+        market_regime = self._regime_provider(ref) if self._regime_provider is not None else None
+        program_supply = (
+            self._supply_provider(buf.symbol, ref) if self._supply_provider is not None else None
+        )
+
         detection_source = ""
         detected_elapsed_sec = 0.0
         reentry_count = 0
@@ -299,6 +340,9 @@ class MarketDataEngine:
             orderbook=ob_features,
             trade_flow=trade_flow,
             price_context=price_context,
+            candles=candle_features,
+            market_regime=market_regime,
+            program_supply=program_supply,
             detection_source=detection_source,
             detected_elapsed_sec=round(detected_elapsed_sec, 2),
             reentry_count=reentry_count,

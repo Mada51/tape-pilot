@@ -145,12 +145,51 @@ class MarketDataConfig(BaseModel):
     max_ticks_per_symbol: int = Field(default=5000, ge=100)
     wall_volume_multiplier: float = Field(default=2.5, ge=1.1)
     record_ticks_in_paper: bool = False
+    max_1m_candles: int = Field(default=120, ge=5, le=1000)
+    max_3m_candles: int = Field(default=120, ge=20, le=1000)
+    recent_3m_high_lookback: int = Field(default=10, ge=1, le=60)
+    ema_fast_period: int = Field(default=5, ge=2, le=50)
+    ema_slow_period: int = Field(default=20, ge=5, le=200)
 
     @model_validator(mode="after")
     def _validate_windows(self) -> MarketDataConfig:
         if not (self.short_window_seconds < self.medium_window_seconds < self.long_window_seconds):
             raise ValueError("Windows must satisfy short < medium < long")
+        if self.ema_fast_period >= self.ema_slow_period:
+            raise ValueError("Candle EMAs must satisfy ema_fast_period < ema_slow_period")
         return self
+
+
+class MarketRegimeConfig(BaseModel):
+    """Market index / proxy regime gate configuration (fail-open to NEUTRAL on errors)."""
+
+    enabled: bool = True
+    poll_interval_seconds: float = Field(default=12.0, ge=3.0, le=300.0)
+    index_market_type: str = Field(default="2")
+    index_code: str = Field(default="201")
+    proxy_symbol: str = Field(default="069500")
+    risk_off_5m_drop_pct: float = Field(default=-0.25, le=0.0)
+    risk_on_5m_rise_pct: float = Field(default=0.20, ge=0.0)
+    risk_off_day_drop_pct: float = Field(default=-1.50, le=0.0)
+    risk_on_day_rise_pct: float = Field(default=0.50, ge=0.0)
+    stale_seconds: float = Field(default=90.0, ge=10.0, le=3600.0)
+
+
+class ProgramSupplyConfig(BaseModel):
+    """Per-symbol program (arbitrage / non-arbitrage) net buy cache configuration."""
+
+    enabled: bool = True
+    poll_interval_seconds: float = Field(default=25.0, ge=5.0, le=300.0)
+    block_on_net_sell_surge: bool = True
+    net_sell_surge_5m_krw: int = Field(default=-1_000_000_000, le=0)
+    stale_seconds: float = Field(default=120.0, ge=15.0, le=3600.0)
+
+
+class TelemetryConfig(BaseModel):
+    """Telemetry recording settings for post-market AI self-improvement (PR #7)."""
+
+    record_blocked_signals: bool = True
+    blocked_signal_sample_interval_sec: float = Field(default=5.0, ge=0.0, le=300.0)
 
 
 class ThinkingLevelSetting(StrEnum):
@@ -235,6 +274,8 @@ class TriggerConfig(BaseModel):
     fast_track_min_exec_strength_10s: float = Field(default=140.0, ge=0.0)
     fake_bid_ask_ratio_threshold: float = Field(default=3.5, gt=0.0)
     fake_buy_ratio_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
+    max_last_1m_upper_wick_ratio: float = Field(default=0.70, ge=0.0, le=1.0)
+    min_last_1m_body_pct: float = Field(default=-0.80, le=0.0)
     stale_elapsed_seconds: float = Field(default=180.0, gt=0.0)
     stale_from_high_1m_pct: float = Field(default=-1.0, le=0.0)
     post_exit_cooldown_sec: float = Field(default=180.0, ge=0.0)
@@ -409,6 +450,9 @@ class StrategyConfig(BaseModel):
     presets: dict[PersonalityPreset, PresetProfile] = Field(default_factory=_default_presets)
     screener: ScreenerConfig = Field(default_factory=ScreenerConfig)
     market_data: MarketDataConfig = Field(default_factory=MarketDataConfig)
+    market_regime: MarketRegimeConfig = Field(default_factory=MarketRegimeConfig)
+    program_supply: ProgramSupplyConfig = Field(default_factory=ProgramSupplyConfig)
+    telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     triggers: TriggerConfig = Field(default_factory=TriggerConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)

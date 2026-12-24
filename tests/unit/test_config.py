@@ -139,6 +139,27 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.risk.trailing_min_profit_pct == pytest.approx(0.30)
     assert strategy.risk.llm_sell_weak_profit_guard_pct == pytest.approx(0.35)
 
+    assert strategy.market_data.max_1m_candles == 120
+    assert strategy.market_data.max_3m_candles == 120
+    assert strategy.market_data.recent_3m_high_lookback == 10
+    assert strategy.market_data.ema_fast_period == 5
+    assert strategy.market_data.ema_slow_period == 20
+
+    assert strategy.market_regime.enabled is True
+    assert strategy.market_regime.risk_off_5m_drop_pct == pytest.approx(-0.25)
+    assert strategy.market_regime.index_market_type == "2"
+    assert strategy.market_regime.index_code == "201"
+    assert strategy.market_regime.proxy_symbol == "069500"
+
+    assert strategy.program_supply.enabled is True
+    assert strategy.program_supply.block_on_net_sell_surge is True
+    assert strategy.program_supply.net_sell_surge_5m_krw == -1_000_000_000
+
+    assert strategy.telemetry.record_blocked_signals is True
+    assert strategy.telemetry.blocked_signal_sample_interval_sec == pytest.approx(5.0)
+    assert strategy.triggers.max_last_1m_upper_wick_ratio == pytest.approx(0.70)
+    assert strategy.triggers.min_last_1m_body_pct == pytest.approx(-0.80)
+
 
 def test_risk_config_blackout_windows_validation_and_disable() -> None:
     from tape_pilot.config import RiskConfig

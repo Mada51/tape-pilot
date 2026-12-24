@@ -1,0 +1,404 @@
+"""Async per-symbol program (arbitrage / non-arbitrage) trading flow cache.
+
+Polls watchlist symbols at a low-frequency interval (default 25s) using Kiwoom
+`ka90008` (종목시간별프로그램매매추이) with automatic fallback to `ka90004`
+(종목별프로그램매매현황) and optional non-arbitrage breakdown via `ka10010`.
+On API errors, mock-server unsupported responses, or stale data, fails open to
+`UNKNOWN` (NEUTRAL) and logs a single WARNING.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import deque
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
+
+from tape_pilot.config import ProgramSupplyConfig
+from tape_pilot.kiwoom.schemas import parse_signed_million_krw
+from tape_pilot.models.market import ProgramSupplySnapshot, SupplyStatus
+from tape_pilot.models.symbol import normalize_symbol
+
+logger = logging.getLogger(__name__)
+
+KST = timezone(timedelta(hours=9))
+_FIVE_MIN_SECONDS = 300.0
+_MAX_HISTORY_SECONDS = 900.0
+
+
+def _parse_hhmmss_seconds(raw: Any) -> int | None:
+    text = str(raw or "").strip()
+    if len(text) < 6 or not text[:6].isdigit():
+        return None
+    hh = int(text[0:2])
+    mm = int(text[2:4])
+    ss = int(text[4:6])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return None
+    return hh * 3600 + mm * 60 + ss
+
+
+class ProgramSupplyCache:
+    """In-memory per-symbol cache of program & non-arbitrage net buy telemetry."""
+
+    def __init__(
+        self,
+        config: ProgramSupplyConfig | None = None,
+        rest_client: Any | None = None,
+    ) -> None:
+        self._config = config or ProgramSupplyConfig()
+        self._rest_client = rest_client
+        self._snapshots: dict[str, ProgramSupplySnapshot] = {}
+        self._history: dict[str, deque[tuple[datetime, int]]] = {}
+        self._last_poll_at: datetime | None = None
+        self._warned_unavailable: bool = False
+        self._ka90008_unavailable: bool = False
+        self._ka10010_unavailable: bool = False
+
+    @property
+    def config(self) -> ProgramSupplyConfig:
+        return self._config
+
+    def should_poll(self, now: datetime | None = None) -> bool:
+        """Return True when the polling interval has elapsed."""
+        if not self._config.enabled or self._rest_client is None:
+            return False
+        ts = now or datetime.now(UTC)
+        if self._last_poll_at is None:
+            return True
+        return (ts - self._last_poll_at).total_seconds() >= self._config.poll_interval_seconds
+
+    def get(self, symbol: str, now: datetime | None = None) -> ProgramSupplySnapshot:
+        """Return the cached supply snapshot in 0ms, failing open to UNKNOWN if stale/missing."""
+        sym = normalize_symbol(symbol)
+        if not self._config.enabled:
+            return ProgramSupplySnapshot(
+                symbol=sym,
+                status=SupplyStatus.UNKNOWN,
+                source="disabled",
+            )
+
+        snap = self._snapshots.get(sym)
+        if snap is None:
+            return ProgramSupplySnapshot(
+                symbol=sym,
+                status=SupplyStatus.UNKNOWN,
+                source="uninitialized",
+            )
+
+        ts = now or datetime.now(UTC)
+        if (
+            snap.updated_at is not None
+            and (ts - snap.updated_at).total_seconds() > self._config.stale_seconds
+        ):
+            return snap.model_copy(
+                update={
+                    "status": SupplyStatus.UNKNOWN,
+                    "is_stale": True,
+                }
+            )
+        return snap
+
+    def ingest_snapshot(self, snapshot: ProgramSupplySnapshot) -> ProgramSupplySnapshot:
+        """Directly inject a ProgramSupplySnapshot (used by ReplayFeed and tests)."""
+        sym = normalize_symbol(snapshot.symbol)
+        ts = snapshot.updated_at or datetime.now(UTC)
+        if snapshot.program_net_buy_krw is not None:
+            self._append_history(sym, ts, snapshot.program_net_buy_krw)
+        self._snapshots[sym] = snapshot
+        return snapshot
+
+    def remove_symbol(self, symbol: str) -> None:
+        sym = normalize_symbol(symbol)
+        self._snapshots.pop(sym, None)
+        self._history.pop(sym, None)
+
+    def prune_symbols(self, active_symbols: Iterable[str]) -> None:
+        active = {normalize_symbol(s) for s in active_symbols}
+        for sym in list(self._snapshots):
+            if sym not in active:
+                self.remove_symbol(sym)
+
+    def record_observation(
+        self,
+        *,
+        symbol: str,
+        program_net_buy_krw: int,
+        source: str,
+        non_arb_net_buy_krw: int | None = None,
+        arb_net_buy_krw: int | None = None,
+        program_delta_5m_krw: int | None = None,
+        now: datetime | None = None,
+    ) -> ProgramSupplySnapshot:
+        """Record a polled per-symbol program flow observation and compute 5m delta."""
+        sym = normalize_symbol(symbol)
+        ts = now or datetime.now(UTC)
+        self._append_history(sym, ts, program_net_buy_krw)
+
+        delta_5m = program_delta_5m_krw
+        if delta_5m is None:
+            delta_5m = self._compute_5m_delta_krw(sym, now=ts, current_net_krw=program_net_buy_krw)
+
+        snapshot = ProgramSupplySnapshot(
+            symbol=sym,
+            status=SupplyStatus.AVAILABLE,
+            source=source,
+            program_net_buy_krw=program_net_buy_krw,
+            non_arb_net_buy_krw=non_arb_net_buy_krw,
+            arb_net_buy_krw=arb_net_buy_krw,
+            program_delta_5m_krw=delta_5m,
+            updated_at=ts,
+            is_stale=False,
+        )
+        self._snapshots[sym] = snapshot
+        self._warned_unavailable = False
+        return snapshot
+
+    async def poll_symbols(
+        self,
+        symbols: Iterable[str],
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, ProgramSupplySnapshot]:
+        """Poll program flow for active watchlist symbols with fail-open UNKNOWN fallback."""
+        ts = now or datetime.now(UTC)
+        normalized = [normalize_symbol(s) for s in symbols if normalize_symbol(s)]
+        if not normalized or not self._config.enabled or self._rest_client is None:
+            return {}
+
+        self._last_poll_at = ts
+        date_str = ts.astimezone(KST).strftime("%Y%m%d")
+        results: dict[str, ProgramSupplySnapshot] = {}
+
+        # Primary: per-symbol ka90008 (종목시간별프로그램매매추이)
+        missing_for_fallback: list[str] = []
+        if not self._ka90008_unavailable:
+            ka90008_errors = 0
+            for sym in normalized:
+                snap = await self._poll_symbol_ka90008(sym, date_str=date_str, now=ts)
+                if snap is not None:
+                    results[sym] = snap
+                else:
+                    missing_for_fallback.append(sym)
+                    ka90008_errors += 1
+            if ka90008_errors == len(normalized):
+                self._ka90008_unavailable = True
+        else:
+            missing_for_fallback = list(normalized)
+
+        # Fallback: market-wide ka90004 (종목별프로그램매매현황) for symbols not resolved
+        if missing_for_fallback:
+            fallback_map = await self._poll_market_ka90004(
+                set(missing_for_fallback),
+                date_str=date_str,
+                now=ts,
+            )
+            for sym in missing_for_fallback:
+                if sym in fallback_map:
+                    results[sym] = fallback_map[sym]
+                else:
+                    unknown = ProgramSupplySnapshot(
+                        symbol=sym,
+                        status=SupplyStatus.UNKNOWN,
+                        source="fallback",
+                        updated_at=ts,
+                        is_stale=True,
+                    )
+                    self._snapshots.setdefault(sym, unknown)
+                    results[sym] = unknown
+
+            if not fallback_map and not results:
+                self._log_unavailable_once("both ka90008 and ka90004 returned no program flow data")
+
+        return results
+
+    async def _poll_symbol_ka90008(
+        self,
+        symbol: str,
+        *,
+        date_str: str,
+        now: datetime,
+    ) -> ProgramSupplySnapshot | None:
+        try:
+            data = await self._rest_client.get_symbol_program_trend(
+                symbol=symbol,
+                date=date_str,
+                amt_qty_tp="1",
+            )
+        except Exception as exc:
+            self._log_unavailable_once(f"ka90008({symbol}) error: {exc}")
+            return None
+
+        rows = data.get("stk_tm_prm_trde_trnsn") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or not rows:
+            return None
+
+        parsed_rows: list[tuple[int | None, int]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            raw_net = row.get("prm_netprps_amt")
+            if raw_net in (None, ""):
+                continue
+            net_krw = parse_signed_million_krw(raw_net)
+            tm_sec = _parse_hhmmss_seconds(row.get("tm"))
+            parsed_rows.append((tm_sec, net_krw))
+
+        if not parsed_rows:
+            return None
+
+        latest_sec, latest_net_krw = parsed_rows[0]
+        delta_5m: int | None = None
+        if latest_sec is not None and len(parsed_rows) >= 2:
+            # Find row closest to >= 5 minutes earlier (or earliest row if < 5m elapsed)
+            target_sec = latest_sec - int(_FIVE_MIN_SECONDS)
+            anchor_net: int | None = None
+            for row_sec, row_net in parsed_rows[1:]:
+                if row_sec is None:
+                    continue
+                if row_sec <= target_sec:
+                    anchor_net = row_net
+                    break
+            if anchor_net is None:
+                # Use oldest available intraday point if at least 1s earlier
+                for row_sec, row_net in reversed(parsed_rows[1:]):
+                    if row_sec is not None and latest_sec - row_sec >= 1:
+                        anchor_net = row_net
+                        break
+            if anchor_net is not None:
+                delta_5m = latest_net_krw - anchor_net
+
+        # Optional non-arb / arb breakdown (if present inline or via ka10010)
+        non_arb_krw: int | None = None
+        arb_krw: int | None = None
+        first_row = rows[0] if isinstance(rows[0], dict) else {}
+        if first_row.get("ndiffpro_trst_netprps_amt") not in (None, ""):
+            non_arb_krw = parse_signed_million_krw(first_row.get("ndiffpro_trst_netprps_amt"))
+        if first_row.get("dfrt_trst_netprps_amt") not in (None, ""):
+            arb_krw = parse_signed_million_krw(first_row.get("dfrt_trst_netprps_amt"))
+
+        if (
+            non_arb_krw is None
+            and not self._ka10010_unavailable
+            and hasattr(self._rest_client, "get_sector_program_flow")
+        ):
+            arb_krw, non_arb_krw = await self._try_fetch_ka10010(symbol)
+
+        return self.record_observation(
+            symbol=symbol,
+            program_net_buy_krw=latest_net_krw,
+            non_arb_net_buy_krw=non_arb_krw,
+            arb_net_buy_krw=arb_krw,
+            program_delta_5m_krw=delta_5m,
+            source="ka90008",
+            now=now,
+        )
+
+    async def _try_fetch_ka10010(self, symbol: str) -> tuple[int | None, int | None]:
+        try:
+            data = await self._rest_client.get_sector_program_flow(symbol=symbol)
+        except Exception:
+            self._ka10010_unavailable = True
+            return None, None
+        if not isinstance(data, dict):
+            self._ka10010_unavailable = True
+            return None, None
+
+        raw_arb = data.get("dfrt_trst_netprps_amt")
+        raw_non_arb = data.get("ndiffpro_trst_netprps_amt")
+        if raw_arb in (None, "") and raw_non_arb in (None, ""):
+            self._ka10010_unavailable = True
+            return None, None
+
+        arb = parse_signed_million_krw(raw_arb) if raw_arb not in (None, "") else None
+        non_arb = parse_signed_million_krw(raw_non_arb) if raw_non_arb not in (None, "") else None
+        return arb, non_arb
+
+    async def _poll_market_ka90004(
+        self,
+        target_symbols: set[str],
+        *,
+        date_str: str,
+        now: datetime,
+    ) -> dict[str, ProgramSupplySnapshot]:
+        matched: dict[str, ProgramSupplySnapshot] = {}
+        for market_tp in ("P00101", "P10102"):
+            if len(matched) == len(target_symbols):
+                break
+            try:
+                data = await self._rest_client.get_program_trading_status(
+                    date=date_str,
+                    mrkt_tp=market_tp,
+                    stex_tp="1",
+                )
+            except Exception as exc:
+                self._log_unavailable_once(f"ka90004({market_tp}) error: {exc}")
+                continue
+
+            rows = data.get("stk_prm_trde_prst") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                continue
+
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                sym = normalize_symbol(str(row.get("stk_cd", "")))
+                if sym not in target_symbols or sym in matched:
+                    continue
+                raw_net = row.get("netprps_prica")
+                if raw_net in (None, ""):
+                    continue
+                net_krw = parse_signed_million_krw(raw_net)
+                matched[sym] = self.record_observation(
+                    symbol=sym,
+                    program_net_buy_krw=net_krw,
+                    source=f"ka90004:{market_tp}",
+                    now=now,
+                )
+        return matched
+
+    def _log_unavailable_once(self, detail: str) -> None:
+        if not self._warned_unavailable:
+            logger.warning(
+                "ProgramSupplyCache failing open to UNKNOWN (suppressed on repeats): %s",
+                detail,
+            )
+            self._warned_unavailable = True
+
+    def _append_history(self, symbol: str, ts: datetime, net_krw: int) -> None:
+        hist = self._history.setdefault(symbol, deque())
+        if hist and ts < hist[-1][0]:
+            return
+        hist.append((ts, net_krw))
+        cutoff = ts - timedelta(seconds=_MAX_HISTORY_SECONDS)
+        while hist and hist[0][0] < cutoff:
+            hist.popleft()
+
+    def _compute_5m_delta_krw(
+        self,
+        symbol: str,
+        *,
+        now: datetime,
+        current_net_krw: int,
+    ) -> int | None:
+        hist = self._history.get(symbol)
+        if not hist or len(hist) < 2:
+            return None
+
+        target = now - timedelta(seconds=_FIVE_MIN_SECONDS)
+        anchor_val: int | None = None
+        for sample_ts, sample_val in hist:
+            if sample_ts <= target:
+                anchor_val = sample_val
+            else:
+                break
+
+        if anchor_val is None:
+            oldest_ts, oldest_val = hist[0]
+            if (now - oldest_ts).total_seconds() >= 1.0:
+                anchor_val = oldest_val
+
+        if anchor_val is None:
+            return None
+        return current_net_krw - anchor_val

@@ -8,7 +8,7 @@ from typing import Any
 
 from tape_pilot.config import PresetProfile
 from tape_pilot.models.decision import PersonalityPreset, TriggerEvent
-from tape_pilot.models.market import FeatureSnapshot
+from tape_pilot.models.market import FeatureSnapshot, MarketRegimeState, SupplyStatus
 from tape_pilot.models.order import Position
 
 _BASE_TAPE_READING_PROMPT = """당신은 한국 주식(KRX) 장초반 초단타(스캘핑) 호가·체결(Tape Reading) 전문 트레이더입니다.
@@ -32,6 +32,10 @@ _BASE_TAPE_READING_PROMPT = """당신은 한국 주식(KRX) 장초반 초단타(
    - 돌파 가속이 강하고 스프레드가 1틱이면 MARKET, 매도벽 직전 눌림 대기면 LIMIT(현재가 또는 매도1호가)를 선택하라.
    - take_profit_pct는 1.0~2.5 범위, stop_loss_pct는 0.6~1.2 범위에서 변동성에 맞게 제안하라.
    - 확신이 불분명하면 무리하게 진입하지 말고 HOLD를 선택하라.
+5. 보조 멀티팩터 요약([분봉]/[장세]/[수급]) 활용:
+   - [분봉] 3m 정배열 + 최근 3m 고점 부근은 돌파 우호, 직전 1m 긴 윗꼬리(>=0.60)나 음봉 몸통은 추격 주의(웜업 부족 NEUTRAL/N/A는 중립).
+   - [장세] RISK_ON은 돌파 우호, RISK_OFF 시 신규 BUY 금지(보유 청산은 정상 판단), NEUTRAL은 종목 수급 우선.
+   - [수급] 프로그램·비차익 최근 5m 순매수 유입은 우호, 대규모 순매도 전환 시 추격 진입 자제(UNKNOWN은 중립).
 
 [출력 규칙]
 - 반드시 지정된 JSON 스키마만 출력하고 마크다운이나 부연 설명은 절대 추가하지 마라.
@@ -185,3 +189,121 @@ def serialize_decision_json(
         now=now,
     )
     return json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))
+
+
+def _format_krw_eok(amount_krw: int | None) -> str:
+    if amount_krw is None:
+        return "UNKNOWN"
+    return f"{amount_krw / 100_000_000:+.1f}억"
+
+
+def format_multifactor_summary(snapshot: FeatureSnapshot) -> str:
+    """Render the exact 3-line compressed multi-factor summary for Stage-2 LLM injection.
+
+    Never passes raw candle or supply arrays to keep `gemini-helium` latency <= 5s.
+    """
+    c = snapshot.candles
+    if c.trend_3m_label == "UPTREND":
+        trend_kr = "정배열"
+    elif c.trend_3m_label == "DOWNTREND":
+        trend_kr = "역배열"
+    else:
+        trend_kr = "NEUTRAL"
+
+    dist_3m_str = f"{c.dist_from_3m_high_pct:+.2f}%" if c.dist_from_3m_high_pct is not None else "N/A"
+    wick_str = f"{c.last_1m_upper_wick_ratio:.2f}" if c.last_1m_upper_wick_ratio is not None else "N/A"
+    body_str = f"{c.last_1m_body_pct:+.2f}%" if c.last_1m_body_pct is not None else "N/A"
+    line_candles = (
+        f"[분봉] 3m 추세={trend_kr}, 최근3m고점대비={dist_3m_str}, "
+        f"직전1m윗꼬리={wick_str}, 직전1m몸통={body_str}"
+    )
+
+    r = snapshot.market_regime
+    if r is None:
+        regime_label = MarketRegimeState.NEUTRAL.value
+        chg_5m_str = "N/A"
+        day_chg_str = "N/A"
+    else:
+        regime_label = r.regime.value
+        chg_5m_str = f"{r.regime_5m_change_pct:+.2f}%" if r.regime_5m_change_pct is not None else "N/A"
+        day_chg_str = f"{r.regime_day_change_pct:+.2f}%" if r.regime_day_change_pct is not None else "N/A"
+    line_regime = f"[장세] 시장레짐={regime_label}, 5m변화율={chg_5m_str}, 당일={day_chg_str}"
+
+    s = snapshot.program_supply
+    if s is None or s.status != SupplyStatus.AVAILABLE or s.is_stale:
+        line_supply = "[수급] 프로그램=UNKNOWN, 비차익=UNKNOWN, 최근5m증감=UNKNOWN"
+    else:
+        line_supply = (
+            f"[수급] 프로그램={_format_krw_eok(s.program_net_buy_krw)}, "
+            f"비차익={_format_krw_eok(s.non_arb_net_buy_krw)}, "
+            f"최근5m증감={_format_krw_eok(s.program_delta_5m_krw)}"
+        )
+
+    return f"{line_candles}\n{line_regime}\n{line_supply}"
+
+
+def serialize_multifactor_context(snapshot: FeatureSnapshot) -> dict[str, Any]:
+    """Serialize structured multi-factor telemetry (candles, regime, supply) for SQLite context_json."""
+    c = snapshot.candles
+    r = snapshot.market_regime
+    s = snapshot.program_supply
+    return {
+        "candles": {
+            "bars_1m_count": c.bars_1m_count,
+            "bars_3m_count": c.bars_3m_count,
+            "ema5_3m": c.ema5_3m,
+            "ema20_3m": c.ema20_3m,
+            "is_3m_uptrend": c.is_3m_uptrend,
+            "trend_3m_label": c.trend_3m_label,
+            "recent_3m_high": c.recent_3m_high,
+            "dist_from_3m_high_pct": c.dist_from_3m_high_pct,
+            "last_1m_upper_wick_ratio": c.last_1m_upper_wick_ratio,
+            "last_1m_body_pct": c.last_1m_body_pct,
+        },
+        "market_regime": (
+            {
+                "regime": r.regime.value,
+                "source": r.source,
+                "index_value": r.index_value,
+                "regime_5m_change_pct": r.regime_5m_change_pct,
+                "regime_day_change_pct": r.regime_day_change_pct,
+                "is_stale": r.is_stale,
+                "reason": r.reason,
+            }
+            if r is not None
+            else None
+        ),
+        "program_supply": (
+            {
+                "status": s.status.value,
+                "source": s.source,
+                "program_net_buy_krw": s.program_net_buy_krw,
+                "non_arb_net_buy_krw": s.non_arb_net_buy_krw,
+                "arb_net_buy_krw": s.arb_net_buy_krw,
+                "program_delta_5m_krw": s.program_delta_5m_krw,
+                "is_stale": s.is_stale,
+            }
+            if s is not None
+            else None
+        ),
+    }
+
+
+def build_llm_user_prompt(
+    snapshot: FeatureSnapshot,
+    *,
+    trigger_event: TriggerEvent | None = None,
+    position: Position | None = None,
+    available_cash_krw: int = 0,
+    now: datetime | None = None,
+) -> str:
+    """Combine single-line compact JSON snapshot with the 3-line multi-factor summary."""
+    compact_json = serialize_decision_json(
+        snapshot,
+        trigger_event=trigger_event,
+        position=position,
+        available_cash_krw=available_cash_krw,
+        now=now,
+    )
+    summary_lines = format_multifactor_summary(snapshot)
+    return f"{compact_json}\n{summary_lines}"

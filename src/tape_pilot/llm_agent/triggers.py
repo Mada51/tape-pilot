@@ -8,7 +8,7 @@ from datetime import UTC, datetime, time, timedelta, timezone
 
 from tape_pilot.config import StrategyConfig
 from tape_pilot.models.decision import TriggerEvent, TriggerType
-from tape_pilot.models.market import FeatureSnapshot
+from tape_pilot.models.market import FeatureSnapshot, MarketRegimeState, SupplyStatus
 from tape_pilot.models.order import Position, PositionState
 from tape_pilot.models.symbol import normalize_symbol
 
@@ -217,6 +217,38 @@ class TriggerEngine:
             logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
             return TriggerEvaluation(triggered=False, block_reason=reason)
 
+        regime_cfg = self._strategy.market_regime
+        if (
+            regime_cfg.enabled
+            and snapshot.market_regime is not None
+            and not snapshot.market_regime.is_stale
+            and snapshot.market_regime.regime == MarketRegimeState.RISK_OFF
+        ):
+            chg5 = snapshot.market_regime.regime_5m_change_pct
+            chg5_str = f"{chg5:+.2f}%" if chg5 is not None else "n/a"
+            reason = (
+                f"market_regime_risk_off(5m={chg5_str}, src={snapshot.market_regime.source})"
+            )
+            logger.info("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+            return TriggerEvaluation(triggered=False, block_reason=reason)
+
+        supply_cfg = self._strategy.program_supply
+        supply = snapshot.program_supply
+        if (
+            supply_cfg.enabled
+            and supply_cfg.block_on_net_sell_surge
+            and supply is not None
+            and supply.status == SupplyStatus.AVAILABLE
+            and not supply.is_stale
+            and supply.program_delta_5m_krw is not None
+            and supply.program_delta_5m_krw <= supply_cfg.net_sell_surge_5m_krw
+        ):
+            delta_eok = supply.program_delta_5m_krw / 100_000_000
+            thresh_eok = supply_cfg.net_sell_surge_5m_krw / 100_000_000
+            reason = f"program_net_sell_surge(delta_5m={delta_eok:+.1f}억<={thresh_eok:+.1f}억)"
+            logger.info("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+            return TriggerEvaluation(triggered=False, block_reason=reason)
+
         blackout = risk.active_blackout_window(now_kst)
         if blackout is not None:
             reason = f"entry_blackout_window({blackout}, now={now_kst.strftime('%H:%M')})"
@@ -283,6 +315,31 @@ class TriggerEngine:
                 f"buy_ratio_10s={flow.buy_vol_ratio_10s:.2f}<{cfg.fake_buy_ratio_threshold})"
             )
             logger.info("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+            return TriggerEvaluation(triggered=False, block_reason=reason)
+
+        candles = snapshot.candles
+        if (
+            cfg.max_last_1m_upper_wick_ratio > 0.0
+            and candles.last_1m_upper_wick_ratio is not None
+            and candles.last_1m_upper_wick_ratio >= cfg.max_last_1m_upper_wick_ratio
+        ):
+            reason = (
+                f"last_1m_upper_wick(ratio={candles.last_1m_upper_wick_ratio:.2f}>="
+                f"{cfg.max_last_1m_upper_wick_ratio:.2f})"
+            )
+            logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+            return TriggerEvaluation(triggered=False, block_reason=reason)
+
+        if (
+            cfg.min_last_1m_body_pct < 0.0
+            and candles.last_1m_body_pct is not None
+            and candles.last_1m_body_pct <= cfg.min_last_1m_body_pct
+        ):
+            reason = (
+                f"last_1m_bearish_body(body={candles.last_1m_body_pct:+.2f}%<="
+                f"{cfg.min_last_1m_body_pct:+.2f}%)"
+            )
+            logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
             return TriggerEvaluation(triggered=False, block_reason=reason)
 
         if (

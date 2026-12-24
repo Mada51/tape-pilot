@@ -40,12 +40,22 @@ from tape_pilot.kiwoom.schemas import WS_TR_ORDERBOOK, WS_TR_TRADE
 from tape_pilot.kiwoom.ws_client import KiwoomWSClient
 from tape_pilot.llm_agent.agent import LLMDecisionAgent
 from tape_pilot.llm_agent.client import BaseLLMProvider, MockLLMClient, create_llm_provider
+from tape_pilot.llm_agent.prompts import serialize_multifactor_context
 from tape_pilot.llm_agent.triggers import TriggerEngine
 from tape_pilot.logging_setup import configure_logging
 from tape_pilot.market_data.features import MarketDataEngine
 from tape_pilot.market_data.recorder import TickRecorder
+from tape_pilot.market_data.regime import MarketRegimeTracker
+from tape_pilot.market_data.supply import ProgramSupplyCache
 from tape_pilot.models.decision import ActionType, OrderType
-from tape_pilot.models.market import ConditionEvent, FeatureSnapshot, OrderbookSnapshot, TradeTick
+from tape_pilot.models.market import (
+    ConditionEvent,
+    FeatureSnapshot,
+    MarketRegimeSnapshot,
+    OrderbookSnapshot,
+    ProgramSupplySnapshot,
+    TradeTick,
+)
 from tape_pilot.models.order import (
     AccountSummary,
     CloseReason,
@@ -308,6 +318,8 @@ class TradingOrchestrator:
         self._ranking_screener: RankingRestScreener | None = None
         self._subscriber: _OrchestratorSubscriber | None = None
         self._watchlist: WatchlistManager | None = None
+        self._regime_tracker: MarketRegimeTracker | None = None
+        self._supply_cache: ProgramSupplyCache | None = None
         self._market_data: MarketDataEngine | None = None
 
         self._dashboard_state = DashboardStateStore(
@@ -334,6 +346,7 @@ class TradingOrchestrator:
         self._replay_trade_date: date | None = None
         self._last_highest_persisted: dict[str, float] = {}
         self._block_counts: dict[str, Counter[str]] = {}
+        self._last_blocked_persisted_at: dict[tuple[str, str], datetime] = {}
         self._last_screener_refresh_mono: float = 0.0
         self._last_account_sync_mono: float = 0.0
         self._is_started = False
@@ -396,6 +409,14 @@ class TradingOrchestrator:
     @property
     def recorder(self) -> TickRecorder | None:
         return self._recorder
+
+    @property
+    def regime_tracker(self) -> MarketRegimeTracker | None:
+        return self._regime_tracker
+
+    @property
+    def supply_cache(self) -> ProgramSupplyCache | None:
+        return self._supply_cache
 
     @property
     def market_data(self) -> MarketDataEngine:
@@ -621,9 +642,19 @@ class TradingOrchestrator:
                 held_symbols_provider=lambda: self._position_monitor.held_symbols,
                 trade_reentry_provider=self._trigger_engine.get_trade_reentry_count,
             )
+            self._regime_tracker = MarketRegimeTracker(
+                self._strategy.market_regime,
+                rest_client=self._rest_client,
+            )
+            self._supply_cache = ProgramSupplyCache(
+                self._strategy.program_supply,
+                rest_client=self._rest_client,
+            )
             self._market_data = MarketDataEngine(
                 self._strategy.market_data,
                 metadata_provider=self._watchlist.get_symbol_metadata,
+                regime_provider=self._regime_tracker.get_current,
+                supply_provider=self._supply_cache.get,
             )
 
             # Wire WS callbacks & optional raw 0B/0D tick recorder before connecting
@@ -662,6 +693,7 @@ class TradingOrchestrator:
                 await self._ws_client.wait_connected(timeout=15.0)
                 await self._ws_client.enable_account_streams()
                 await self._watchlist.refresh()
+                await self._poll_multifactor_context(now=self._now_utc(), force=True)
                 self._last_screener_refresh_mono = asyncio.get_running_loop().time()
                 self._last_account_sync_mono = self._last_screener_refresh_mono
 
@@ -838,6 +870,8 @@ class TradingOrchestrator:
             on_condition=self.handle_condition,
             on_orderbook=self.handle_orderbook,
             on_trade=self.handle_trade,
+            on_regime=self.handle_regime,
+            on_supply=self.handle_supply,
             stop_event=self._stop_event,
         )
         # Final housekeeping pass for any expired resting limit orders / EOD checks
@@ -845,6 +879,26 @@ class TradingOrchestrator:
         await self._refresh_dashboard_state(emit=True)
 
     # --- Real-time Event Pipeline ---
+
+    async def handle_regime(self, snapshot: MarketRegimeSnapshot) -> None:
+        """Ingest a recorded REGIME snapshot during offline replay."""
+        if snapshot.updated_at is not None:
+            self._current_event_ts = snapshot.updated_at
+            if self._settings.bot_mode == BotMode.REPLAY:
+                self._replay_trade_date = snapshot.updated_at.date()
+        self._events_processed += 1
+        if self._regime_tracker is not None:
+            self._regime_tracker.ingest_snapshot(snapshot)
+
+    async def handle_supply(self, snapshot: ProgramSupplySnapshot) -> None:
+        """Ingest a recorded SUPPLY snapshot during offline replay."""
+        if snapshot.updated_at is not None:
+            self._current_event_ts = snapshot.updated_at
+            if self._settings.bot_mode == BotMode.REPLAY:
+                self._replay_trade_date = snapshot.updated_at.date()
+        self._events_processed += 1
+        if self._supply_cache is not None:
+            self._supply_cache.ingest_snapshot(snapshot)
 
     async def handle_condition(self, event: ConditionEvent) -> None:
         """Process 02 condition insert/delete/snapshot event."""
@@ -929,6 +983,44 @@ class TradingOrchestrator:
         await self._evaluate_snapshot_for_llm(snapshot, now=tick.timestamp, now_kst=now_kst)
         await self._refresh_dashboard_state(emit=False)
 
+    async def _maybe_record_blocked_signal(
+        self,
+        *,
+        snapshot: FeatureSnapshot,
+        block_key: str,
+        block_reason: str,
+        now: datetime,
+    ) -> None:
+        """Persist throttled Stage-1 blocked entry signals for post-market AI analysis."""
+        tel = self._strategy.telemetry
+        if not tel.record_blocked_signals or self._repo is None:
+            return
+        sym = normalize_symbol(snapshot.symbol)
+        throttle_key = (sym, block_key)
+        last_ts = self._last_blocked_persisted_at.get(throttle_key)
+        if (
+            last_ts is not None
+            and tel.blocked_signal_sample_interval_sec > 0.0
+            and (now - last_ts).total_seconds() < tel.blocked_signal_sample_interval_sec
+        ):
+            return
+
+        self._last_blocked_persisted_at[throttle_key] = now
+        with suppress(Exception):
+            await self._repo.insert_blocked_signal(
+                mode=self._settings.bot_mode.value,
+                symbol=sym,
+                detection_source=snapshot.detection_source or "unknown",
+                block_key=block_key,
+                block_reason=block_reason,
+                last_price=snapshot.price_context.last_price,
+                vwap_gap_pct=round(snapshot.price_context.vwap_deviation_pct, 3),
+                buy_ratio_10s=round(snapshot.trade_flow.buy_vol_ratio_10s, 3),
+                exec_strength_10s=round(snapshot.trade_flow.exec_strength_10s, 2),
+                context_payload=serialize_multifactor_context(snapshot),
+                created_at=now,
+            )
+
     async def _evaluate_snapshot_for_llm(
         self,
         snapshot: FeatureSnapshot,
@@ -988,6 +1080,13 @@ class TradingOrchestrator:
                 key = block_reason.split("(", 1)[0]
                 self._block_counts.setdefault(sym, Counter())[key] += 1
                 self._dashboard_state.set_trigger_status(sym, f"BLOCK: {block_reason}")
+                if pos is None:
+                    await self._maybe_record_blocked_signal(
+                        snapshot=snapshot,
+                        block_key=key,
+                        block_reason=block_reason,
+                        now=now,
+                    )
             return
 
         trig_event = eval_res.trigger.event
@@ -1029,7 +1128,7 @@ class TradingOrchestrator:
             risk_reject_reason = risk_check.reject_reason
             approved_intent = risk_check.intent
 
-        # Persist LLM decision in SQLite
+        # Persist LLM decision in SQLite (with multi-factor context_json for PR #7 telemetry)
         decision_id = await self._repo.insert_decision(
             mode=self._settings.bot_mode.value,
             symbol=sym,
@@ -1040,6 +1139,7 @@ class TradingOrchestrator:
             llm_result=llm_result,
             risk_approved=risk_approved,
             risk_reject_reason=risk_reject_reason,
+            context_payload=eval_res.multifactor_context,
             created_at=now,
         )
 
@@ -1238,7 +1338,31 @@ class TradingOrchestrator:
                     self._account_summary = await self._broker.get_account_summary()
                 self._last_account_sync_mono = loop_now
 
+            await self._poll_multifactor_context(now=ref_utc, force=False)
+
         await self._refresh_dashboard_state(emit=True)
+
+    async def _poll_multifactor_context(self, *, now: datetime, force: bool = False) -> None:
+        """Asynchronously refresh market regime (12s) and watchlist program supply (25s) caches."""
+        if self._regime_tracker is not None and (force or self._regime_tracker.should_poll(now)):
+            with suppress(Exception):
+                regime_snap = await self._regime_tracker.poll_once(now=now)
+                if self._recorder is not None:
+                    self._recorder.record_regime(regime_snap)
+
+        if (
+            self._supply_cache is not None
+            and self._watchlist is not None
+            and (force or self._supply_cache.should_poll(now))
+        ):
+            active_syms = self._watchlist.active_watchlist
+            self._supply_cache.prune_symbols(active_syms)
+            if active_syms:
+                with suppress(Exception):
+                    supply_snaps = await self._supply_cache.poll_symbols(active_syms, now=now)
+                    if self._recorder is not None:
+                        for supply_snap in supply_snaps.values():
+                            self._recorder.record_supply(supply_snap)
 
     async def _check_replay_housekeeping(self) -> None:
         if self._current_event_ts is not None:
@@ -1426,6 +1550,11 @@ class TradingOrchestrator:
                 "avg_llm_latency_ms": daily.avg_llm_latency_ms,
             }
 
+        regime_snap = (
+            self._regime_tracker.get_current(now_ts)
+            if self._regime_tracker is not None
+            else None
+        )
         self._dashboard_state.update_runtime(
             status_patch={
                 "ws_connected": bool(self._ws_client and self._ws_client.is_connected),
@@ -1438,6 +1567,10 @@ class TradingOrchestrator:
                 "daily_unrealized_pnl_krw": unrealized,
                 "daily_pnl_pct": pnl_pct,
                 "circuit_breaker_tripped": cb_tripped,
+                "market_regime": regime_snap.regime.value if regime_snap is not None else "NEUTRAL",
+                "market_regime_5m_pct": (
+                    regime_snap.regime_5m_change_pct if regime_snap is not None else None
+                ),
             },
             watchlist=watchlist_rows,
             positions=position_cards,
