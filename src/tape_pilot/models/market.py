@@ -190,6 +190,81 @@ class PriceContextFeatures(BaseModel):
     breakdown_1m_low: bool = False
 
 
+class CandleBar(BaseModel):
+    """Single OHLCV candle bar assembled locally from 0B trade ticks."""
+
+    bucket_start: datetime
+    interval_minutes: int = Field(ge=1)
+    open: int = Field(gt=0)
+    high: int = Field(gt=0)
+    low: int = Field(gt=0)
+    close: int = Field(gt=0)
+    volume: int = Field(default=0, ge=0)
+    tick_count: int = Field(default=0, ge=0)
+
+
+class CandleFeatures(BaseModel):
+    """0ms locally-aggregated 1m/3m candle features (None/NEUTRAL while warming up)."""
+
+    bars_1m_count: int = 0
+    bars_3m_count: int = 0
+    ema5_3m: float | None = None
+    ema20_3m: float | None = None
+    is_3m_uptrend: bool | None = None
+    trend_3m_label: str = "NEUTRAL"  # "UPTREND" | "DOWNTREND" | "NEUTRAL"
+    recent_3m_high: int | None = None
+    dist_from_3m_high_pct: float | None = None
+    last_1m_upper_wick_ratio: float | None = None
+    last_1m_body_pct: float | None = None
+
+
+class MarketRegimeState(StrEnum):
+    """Intraday broad-market regime state derived from KOSPI200 index or proxy ETF."""
+
+    RISK_ON = "RISK_ON"
+    NEUTRAL = "NEUTRAL"
+    RISK_OFF = "RISK_OFF"
+
+
+class MarketRegimeSnapshot(BaseModel):
+    """Cached market regime snapshot (fail-open to NEUTRAL when unavailable or stale)."""
+
+    regime: MarketRegimeState = MarketRegimeState.NEUTRAL
+    source: str = "unknown"
+    index_value: float = 0.0
+    regime_5m_change_pct: float | None = None
+    regime_day_change_pct: float | None = None
+    updated_at: datetime | None = None
+    is_stale: bool = False
+    reason: str = "uninitialized"
+
+
+class SupplyStatus(StrEnum):
+    """Availability state for per-symbol program supply telemetry."""
+
+    AVAILABLE = "AVAILABLE"
+    UNKNOWN = "UNKNOWN"
+
+
+class ProgramSupplySnapshot(BaseModel):
+    """Cached per-symbol program (arbitrage / non-arbitrage) net buy telemetry."""
+
+    symbol: str = Field(min_length=6, max_length=12)
+    status: SupplyStatus = SupplyStatus.UNKNOWN
+    source: str = "unknown"
+    program_net_buy_krw: int | None = None
+    non_arb_net_buy_krw: int | None = None
+    arb_net_buy_krw: int | None = None
+    program_delta_5m_krw: int | None = None
+    updated_at: datetime | None = None
+    is_stale: bool = False
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: object) -> object:
+        return normalize_symbol(str(value)) if value is not None else value
+
+
 class FeatureSnapshot(BaseModel):
     """Compressed per-symbol feature bundle fed into triggers and LLM prompts."""
 
@@ -198,6 +273,9 @@ class FeatureSnapshot(BaseModel):
     orderbook: OrderbookFeatures
     trade_flow: TradeFlowFeatures
     price_context: PriceContextFeatures
+    candles: CandleFeatures = Field(default_factory=CandleFeatures)
+    market_regime: MarketRegimeSnapshot | None = None
+    program_supply: ProgramSupplySnapshot | None = None
     detection_source: str = ""
     detected_elapsed_sec: float = Field(default=0.0, ge=0.0)
     reentry_count: int = Field(default=0, ge=0)

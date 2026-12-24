@@ -68,15 +68,22 @@ class TradeRepository:
         llm_result: LLMResult,
         risk_approved: bool,
         risk_reject_reason: str | None = None,
+        context_payload: dict[str, Any] | str | None = None,
         created_at: datetime | None = None,
     ) -> int:
-        """Persist an LLM decision record with latency, token usage, and risk outcome."""
+        """Persist an LLM decision record with latency, token usage, multi-factor context, and risk outcome."""
         ts = (created_at or datetime.now(UTC)).isoformat()
         snapshot_json = (
             input_snapshot
             if isinstance(input_snapshot, str)
             else json.dumps(input_snapshot, ensure_ascii=False, separators=(",", ":"))
         )
+        if context_payload is None:
+            context_json: str | None = None
+        elif isinstance(context_payload, str):
+            context_json = context_payload
+        else:
+            context_json = json.dumps(context_payload, ensure_ascii=False, separators=(",", ":"))
         decision_json = llm_result.decision.model_dump_json()
 
         async with self._db.transaction() as tx:
@@ -86,8 +93,8 @@ class TradeRepository:
                     created_at, mode, symbol, detection_source, detected_elapsed_sec,
                     trigger_type, input_snapshot_json, decision_json, action, confidence,
                     reason, provider, model, latency_ms, prompt_tokens, completion_tokens,
-                    is_fallback, risk_approved, risk_reject_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    is_fallback, risk_approved, risk_reject_reason, context_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -109,10 +116,82 @@ class TradeRepository:
                     1 if llm_result.is_fallback else 0,
                     1 if risk_approved else 0,
                     risk_reject_reason,
+                    context_json,
                 ),
             )
             assert cursor.lastrowid is not None
             return int(cursor.lastrowid)
+
+    async def insert_blocked_signal(
+        self,
+        *,
+        mode: str,
+        symbol: str,
+        detection_source: str,
+        block_key: str,
+        block_reason: str,
+        last_price: int = 0,
+        vwap_gap_pct: float | None = None,
+        buy_ratio_10s: float | None = None,
+        exec_strength_10s: float | None = None,
+        context_payload: dict[str, Any] | str | None = None,
+        created_at: datetime | None = None,
+    ) -> int:
+        """Persist a sampled Stage-1 blocked entry signal for post-market missed-opportunity analysis."""
+        ts = (created_at or datetime.now(UTC)).isoformat()
+        if context_payload is None:
+            context_json: str | None = None
+        elif isinstance(context_payload, str):
+            context_json = context_payload
+        else:
+            context_json = json.dumps(context_payload, ensure_ascii=False, separators=(",", ":"))
+
+        async with self._db.transaction() as tx:
+            cursor = await tx.execute(
+                """
+                INSERT INTO blocked_signals (
+                    created_at, mode, symbol, detection_source, block_key, block_reason,
+                    last_price, vwap_gap_pct, buy_ratio_10s, exec_strength_10s, context_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    mode,
+                    normalize_symbol(symbol),
+                    detection_source,
+                    block_key,
+                    block_reason,
+                    int(last_price),
+                    float(vwap_gap_pct) if vwap_gap_pct is not None else None,
+                    float(buy_ratio_10s) if buy_ratio_10s is not None else None,
+                    float(exec_strength_10s) if exec_strength_10s is not None else None,
+                    context_json,
+                ),
+            )
+            assert cursor.lastrowid is not None
+            return int(cursor.lastrowid)
+
+    async def get_blocked_signals(
+        self,
+        *,
+        trade_date: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Query sampled Stage-1 blocked entry signals for post-market AI analysis."""
+        like = _date_like_param(trade_date)
+        cursor = await self._db.connection.execute(
+            """
+            SELECT id, created_at, mode, symbol, detection_source, block_key, block_reason,
+                   last_price, vwap_gap_pct, buy_ratio_10s, exec_strength_10s, context_json
+            FROM blocked_signals
+            WHERE created_at LIKE ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (like, int(limit)),
+        )
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
 
     async def upsert_order(self, order: OrderRecord) -> None:
         """Insert or update an order record inside an explicit transaction."""
@@ -326,7 +405,8 @@ class TradeRepository:
             """
             SELECT id, created_at, mode, symbol, detection_source, detected_elapsed_sec,
                    trigger_type, action, confidence, reason, provider, model, latency_ms,
-                   prompt_tokens, completion_tokens, is_fallback, risk_approved, risk_reject_reason
+                   prompt_tokens, completion_tokens, is_fallback, risk_approved,
+                   risk_reject_reason, context_json
             FROM llm_decisions
             ORDER BY id DESC
             LIMIT ?

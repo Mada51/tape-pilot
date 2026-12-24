@@ -11,9 +11,12 @@ from tape_pilot.llm_agent.client import (
     create_llm_provider,
 )
 from tape_pilot.llm_agent.prompts import (
+    build_llm_user_prompt,
     build_system_prompt,
+    format_multifactor_summary,
     serialize_decision_context,
     serialize_decision_json,
+    serialize_multifactor_context,
 )
 from tape_pilot.llm_agent.triggers import TriggerEngine, TriggerEvaluation
 
@@ -28,8 +31,11 @@ __all__ = [
     "OpenAICompatibleProvider",
     "TriggerEngine",
     "TriggerEvaluation",
+    "build_llm_user_prompt",
     "build_system_prompt",
     "create_llm_provider",
+    "format_multifactor_summary",
     "serialize_decision_context",
     "serialize_decision_json",
+    "serialize_multifactor_context",
 ]

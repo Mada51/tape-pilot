@@ -53,7 +53,35 @@ market_data:
   long_window_seconds: 300
   max_ticks_per_symbol: 5000
   wall_volume_multiplier: 2.5            # 평균 호가 잔량 대비 2.5배 이상이면 대량 호가벽으로 탐지
-  record_ticks_in_paper: false           # true면 paper 모드 실시간 0B/0D를 data/replays/에 녹화
+  record_ticks_in_paper: false           # true면 paper 모드 실시간 0B/0D/REGIME/SUPPLY를 data/replays/에 녹화
+  max_1m_candles: 120                    # 종목별 메모리 보관 1분봉 최대 개수
+  max_3m_candles: 120                    # 종목별 메모리 보관 3분봉 최대 개수
+  recent_3m_high_lookback: 10            # 최근 N개 완성 3분봉 고점 대비 거리 계산용
+  ema_fast_period: 5                     # 3분봉 단기 EMA 기간
+  ema_slow_period: 20                    # 3분봉 장기 EMA 기간
+
+market_regime:
+  enabled: true                          # 지수/프록시 기반 시장 레짐 게이트 활성화
+  poll_interval_seconds: 12.0            # 10~15초 주기 비동기 폴링
+  index_market_type: "2"                 # ka20001 시장구분 (2: 코스피200, 0: 코스피, 1: 코스닥)
+  index_code: "201"                      # ka20001 업종코드 (201: KOSPI200, 001: KOSPI)
+  proxy_symbol: "069500"                 # ka20001 미지원/실패 시 KODEX200 (ka10001) 자동 폴백
+  risk_off_5m_drop_pct: -0.25            # 최근 5분간 급락(-0.25% 이하) 시 RISK_OFF -> 신규 BUY 차단
+  risk_on_5m_rise_pct: 0.20              # 최근 5분간 상승(+0.20% 이상) 시 RISK_ON
+  risk_off_day_drop_pct: -1.50           # 당일 지수 급락(-1.50% 이하) 시 RISK_OFF
+  risk_on_day_rise_pct: 0.50             # 당일 지수 상승(+0.50% 이상 & 5분 보합 이상) 시 RISK_ON
+  stale_seconds: 90.0                    # 데이터 지연 시 NEUTRAL 안전 폴백(fail-open)
+
+program_supply:
+  enabled: true                          # 종목별 프로그램(비차익/차익) 순매수 비동기 캐시 활성화
+  poll_interval_seconds: 25.0            # 20~30초 주기 비동기 폴링
+  block_on_net_sell_surge: true          # 최근 5분 프로그램 대규모 순매도 전환 시 신규 진입 차단
+  net_sell_surge_5m_krw: -1000000000     # 5분 순매수 증감 <= -10억원 시 진입 차단 (0이면 차단 비활성화)
+  stale_seconds: 120.0                   # 데이터 지연/미지원 시 UNKNOWN 안전 폴백(fail-open)
+
+telemetry:
+  record_blocked_signals: true           # Stage-1 주요 차단 시그널 SQLite blocked_signals 샘플링 저장 (PR #7용)
+  blocked_signal_sample_interval_sec: 5.0 # (종목, 차단키)당 최소 기록 간격 (초)
 
 llm:
   thinking_level: "low"                  # 최신 google-genai thinking_level: minimal | low | medium | high | xhigh (thinking_budget 미사용)
@@ -74,6 +102,8 @@ triggers:
   fast_track_min_exec_strength_10s: 140.0 # ENTRY_FAST_TRACK 최소 10초 체결강도 (%)
   fake_bid_ask_ratio_threshold: 3.5      # 허매수 설거지 의심: 호가 잔량비 상한
   fake_buy_ratio_threshold: 0.55         # 허매수 설거지 의심: 10초 매수체결 비중 하한
+  max_last_1m_upper_wick_ratio: 0.70     # 완성 직전 1분봉 긴 윗꼬리(>=70%) 추격 매수 차단 (웜업 시 None -> 통과)
+  min_last_1m_body_pct: -0.80            # 완성 직전 1분봉 장대음봉(<=-0.80%) 추격 매수 차단 (웜업 시 None -> 통과)
   stale_elapsed_seconds: 180.0           # 편입 후 경과 시간 초과 기준 (초)
   stale_from_high_1m_pct: -1.0           # 편입 경과 시 1분 고가 대비 하락 차단 기준 (%)
   post_exit_cooldown_sec: 180.0          # 청산(익절/손절/LLM) 직후 종목별 재진입 금지 쿨다운 (초)

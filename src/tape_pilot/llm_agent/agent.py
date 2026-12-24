@@ -10,9 +10,10 @@ from typing import Any
 from tape_pilot.config import StrategyConfig
 from tape_pilot.llm_agent.client import BaseLLMProvider, LLMResult
 from tape_pilot.llm_agent.prompts import (
+    build_llm_user_prompt,
     build_system_prompt,
     serialize_decision_context,
-    serialize_decision_json,
+    serialize_multifactor_context,
 )
 from tape_pilot.llm_agent.triggers import TriggerEngine, TriggerEvaluation
 from tape_pilot.models.market import FeatureSnapshot
@@ -26,6 +27,7 @@ class AgentEvaluation:
     trigger: TriggerEvaluation
     llm_result: LLMResult | None = None
     context_payload: dict[str, Any] | None = None
+    multifactor_context: dict[str, Any] | None = None
 
 
 class LLMDecisionAgent:
@@ -91,7 +93,8 @@ class LLMDecisionAgent:
             available_cash_krw=available_cash_krw,
             now=now,
         )
-        payload_json = serialize_decision_json(
+        mf_ctx = serialize_multifactor_context(event_snap)
+        user_prompt = build_llm_user_prompt(
             event_snap,
             trigger_event=trig_eval.event,
             position=position,
@@ -100,10 +103,11 @@ class LLMDecisionAgent:
         )
 
         async with self._semaphore:
-            result = await self._provider.decide(self._system_prompt, payload_json)
+            result = await self._provider.decide(self._system_prompt, user_prompt)
 
         return AgentEvaluation(
             trigger=trig_eval,
             llm_result=result,
             context_payload=ctx,
+            multifactor_context=mf_ctx,
         )

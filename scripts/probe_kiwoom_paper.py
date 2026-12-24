@@ -21,6 +21,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Callable, Iterable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -36,15 +37,28 @@ if str(_SRC_DIR) not in sys.path:
 from tape_pilot.config import AppSettings, BotMode  # noqa: E402
 from tape_pilot.kiwoom.schemas import (  # noqa: E402
     PATH_ACCOUNT,
+    PATH_MRKCOND,
     PATH_OAUTH_TOKEN,
     PATH_RANKING,
+    PATH_SECT,
+    PATH_STKINFO,
     TR_ACCOUNT_DEPOSIT,
     TR_ACCOUNT_HOLDINGS,
+    TR_PROGRAM_STATUS,
     TR_RANKING_TRADING_VALUE,
+    TR_SECTOR_INDEX,
+    TR_SECTOR_PROGRAM,
+    TR_STOCK_BASIC_INFO,
+    TR_SYMBOL_PROGRAM_TREND,
     WS_TR_ORDERBOOK,
     WS_TR_TRADE,
     build_account_deposit_payload,
     build_account_holdings_payload,
+    build_program_status_payload,
+    build_sector_index_payload,
+    build_sector_program_payload,
+    build_stock_basic_info_payload,
+    build_symbol_program_trend_payload,
     build_trading_value_ranking_payload,
     build_ws_condition_list_frame,
     build_ws_login_frame,
@@ -55,6 +69,8 @@ from tape_pilot.kiwoom.schemas import (  # noqa: E402
     parse_ws_orderbook,
     parse_ws_trade_tick,
 )
+
+_KST = timezone(timedelta(hours=9))
 
 MASK_PLACEHOLDER = "***MASKED***"
 
@@ -471,6 +487,75 @@ async def run_probe(
             label="Step 4: Top Trading Value Ranking (ka10032)",
         )
 
+        # Step 4-B: Market Regime Probe (ka20001 KOSPI200 + ka10001 KODEX200 069500 proxy)
+        step4b_ka20001 = await _post_rest_probe(
+            http=http,
+            base_url=rest_base,
+            path=PATH_SECT,
+            api_id=TR_SECTOR_INDEX,
+            token=access_token,
+            payload=build_sector_index_payload(mrkt_tp="2", inds_cd="201"),
+            secrets=secrets,
+            out=out,
+            label="Step 4-B1: Market Regime Index - KOSPI200 (ka20001)",
+        )
+        step4b_ka10001 = await _post_rest_probe(
+            http=http,
+            base_url=rest_base,
+            path=PATH_STKINFO,
+            api_id=TR_STOCK_BASIC_INFO,
+            token=access_token,
+            payload=build_stock_basic_info_payload(symbol="069500"),
+            secrets=secrets,
+            out=out,
+            label="Step 4-B2: Market Regime Proxy ETF - KODEX200 069500 (ka10001)",
+        )
+
+        # Step 4-C: Program Supply Probe (ka90008 per-symbol + ka90004 market-wide + ka10010 non-arb)
+        kst_date = datetime.now(_KST).strftime("%Y%m%d")
+        norm_sym = normalize_symbol(symbol)
+        step4c_ka90008 = await _post_rest_probe(
+            http=http,
+            base_url=rest_base,
+            path=PATH_MRKCOND,
+            api_id=TR_SYMBOL_PROGRAM_TREND,
+            token=access_token,
+            payload=build_symbol_program_trend_payload(
+                symbol=norm_sym,
+                date=kst_date,
+                amt_qty_tp="1",
+            ),
+            secrets=secrets,
+            out=out,
+            label=f"Step 4-C1: Symbol Program Trading Trend - {norm_sym} (ka90008)",
+        )
+        step4c_ka90004 = await _post_rest_probe(
+            http=http,
+            base_url=rest_base,
+            path=PATH_STKINFO,
+            api_id=TR_PROGRAM_STATUS,
+            token=access_token,
+            payload=build_program_status_payload(
+                date=kst_date,
+                mrkt_tp="P00101",
+                stex_tp="1",
+            ),
+            secrets=secrets,
+            out=out,
+            label="Step 4-C2: Market Program Trading Status - KOSPI (ka90004)",
+        )
+        step4c_ka10010 = await _post_rest_probe(
+            http=http,
+            base_url=rest_base,
+            path=PATH_SECT,
+            api_id=TR_SECTOR_PROGRAM,
+            token=access_token,
+            payload=build_sector_program_payload(symbol=norm_sym),
+            secrets=secrets,
+            out=out,
+            label=f"Step 4-C3: Arb/Non-Arb Program Flow - {norm_sym} (ka10010)",
+        )
+
         # Step 5: WS LOGIN + CNSRLST + 005930 (0B/0D) 3 packets
         step5 = await _probe_websocket(
             ws_url=ws_url,
@@ -490,6 +575,11 @@ async def run_probe(
             "step2_kt00001": step2,
             "step3_kt00018": step3,
             "step4_ka10032": step4,
+            "step4b_ka20001": step4b_ka20001,
+            "step4b_ka10001": step4b_ka10001,
+            "step4c_ka90008": step4c_ka90008,
+            "step4c_ka90004": step4c_ka90004,
+            "step4c_ka10010": step4c_ka10010,
             "step5_ws": step5,
         }
     finally:
