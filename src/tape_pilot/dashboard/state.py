@@ -22,6 +22,8 @@ class DashboardStateStore:
         preset: str = "aggressive",
         llm_provider: str = "mock",
         llm_model: str = "mock-tape-reader",
+        market_data_source: str = "paper",
+        execution_backend: str = "kiwoom_paper",
         daily_max_loss_pct: float = -5.0,
         max_decisions: int = 100,
     ) -> None:
@@ -30,6 +32,8 @@ class DashboardStateStore:
             "preset": preset,
             "llm_provider": llm_provider,
             "llm_model": llm_model,
+            "market_data_source": market_data_source,
+            "execution_backend": execution_backend,
             "ws_connected": False,
             "active_conditions": [],
             "using_fallback": False,

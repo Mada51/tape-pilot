@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
 
+from tape_pilot.config import is_real_kiwoom_url
 from tape_pilot.kiwoom.auth import KiwoomAuthManager
 from tape_pilot.kiwoom.exceptions import (
     KiwoomAPIError,
     KiwoomOrderError,
     KiwoomRateLimitError,
+    ReadOnlyClientError,
     UnsupportedExchangeError,
 )
 from tape_pilot.kiwoom.rate_limiter import PriorityTokenBucketLimiter, RequestPriority
@@ -61,9 +64,19 @@ from tape_pilot.models.order import AccountSummary
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MOCK_MIN_REQUEST_INTERVAL_SEC = 0.50
+DEFAULT_REAL_MIN_REQUEST_INTERVAL_SEC = 0.25
+READ_ONLY_BLOCKED_PATHS = frozenset({PATH_ORDER.lower().rstrip("/")})
+READ_ONLY_BLOCKED_TR_CODES = frozenset({
+    TR_ORDER_BUY.lower(),
+    TR_ORDER_SELL.lower(),
+    TR_ORDER_AMEND.lower(),
+    TR_ORDER_CANCEL.lower(),
+})
+
 
 class KiwoomRESTClient:
-    """Async REST client for Kiwoom OpenAPI (mock/live selectable via base_url)."""
+    """Async REST client for Kiwoom OpenAPI with read-only guard and global request pacing."""
 
     def __init__(
         self,
@@ -72,22 +85,49 @@ class KiwoomRESTClient:
         auth: KiwoomAuthManager,
         rate_limiter: PriorityTokenBucketLimiter,
         krx_only: bool = True,
+        read_only: bool = False,
+        min_request_interval_sec: float | None = None,
         timeout_seconds: float = 10.0,
         max_429_retries: int = 3,
         retry_base_seconds: float = 0.5,
         http_client: httpx.AsyncClient | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._auth = auth
         self._rate_limiter = rate_limiter
         self._krx_only = krx_only
+        self._read_only = bool(read_only)
+        if min_request_interval_sec is None:
+            self._min_request_interval_sec = (
+                DEFAULT_REAL_MIN_REQUEST_INTERVAL_SEC
+                if is_real_kiwoom_url(self._base_url)
+                else DEFAULT_MOCK_MIN_REQUEST_INTERVAL_SEC
+            )
+        else:
+            self._min_request_interval_sec = max(0.0, float(min_request_interval_sec))
         self._timeout = timeout_seconds
         self._max_429_retries = max_429_retries
         self._retry_base_seconds = retry_base_seconds
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
         self._sleep = sleep
+        self._clock = clock
+        self._pacing_lock = asyncio.Lock()
+        self._last_request_mono: float | None = None
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    @property
+    def min_request_interval_sec(self) -> float:
+        return self._min_request_interval_sec
 
     async def __aenter__(self) -> KiwoomRESTClient:
         await self._get_client()
@@ -111,6 +151,36 @@ class KiwoomRESTClient:
         if self._owned_client is not None and not self._owned_client.is_closed:
             await self._owned_client.aclose()
             self._owned_client = None
+
+    def _assert_writable(self, *, api_id: str, path: str) -> None:
+        """Physically block order/mutation TRs and paths before any token or network call."""
+        if not self._read_only:
+            return
+        norm_id = str(api_id).strip().lower()
+        norm_path = str(path).strip().lower().rstrip("/")
+        path_blocked = any(
+            norm_path == blocked or norm_path.startswith(f"{blocked}/")
+            for blocked in READ_ONLY_BLOCKED_PATHS
+        )
+        if norm_id in READ_ONLY_BLOCKED_TR_CODES or path_blocked:
+            raise ReadOnlyClientError(
+                f"Blocked order/mutation TR {api_id!r} on path {path!r}: "
+                f"KiwoomRESTClient({self._base_url}) is read_only=True"
+            )
+
+    async def _wait_global_pacing(self) -> None:
+        """Serialize global request spacing across concurrent loops to avoid HTTP 429 bursts."""
+        interval = self._min_request_interval_sec
+        if interval <= 0.0:
+            return
+        async with self._pacing_lock:
+            now_mono = self._clock()
+            if self._last_request_mono is not None:
+                wait_sec = interval - (now_mono - self._last_request_mono)
+                if wait_sec > 0.0:
+                    await self._sleep(wait_sec)
+                    now_mono = self._clock()
+            self._last_request_mono = now_mono
 
     def _validate_exchange(self, exchange: ExchangeType | str) -> ExchangeType:
         try:
@@ -142,7 +212,10 @@ class KiwoomRESTClient:
         cont_yn: str = "N",
         next_key: str = "",
     ) -> dict[str, Any]:
-        """Execute a rate-limited, authenticated Kiwoom REST POST request."""
+        """Execute a globally paced, rate-limited, authenticated Kiwoom REST POST request."""
+        # Physical read-only barrier: runs BEFORE rate limiter, OAuth token, or httpx
+        self._assert_writable(api_id=api_id, path=path)
+
         client = await self._get_client()
         url = path if client.base_url.host else f"{self._base_url}{path}"
 
@@ -151,6 +224,7 @@ class KiwoomRESTClient:
 
         while True:
             await self._rate_limiter.acquire(priority)
+            await self._wait_global_pacing()
             token = await self._auth.get_token()
             headers = {
                 "api-id": api_id,
@@ -233,6 +307,7 @@ class KiwoomRESTClient:
         exchange: ExchangeType | str = ExchangeType.KRX,
     ) -> OrderResponse:
         """Place a KRX buy order (TR: kt10000)."""
+        self._assert_writable(api_id=TR_ORDER_BUY, path=PATH_ORDER)
         if quantity <= 0:
             raise KiwoomOrderError(f"Order quantity must be > 0, got {quantity}")
         resolved_exchange = self._validate_exchange(exchange)
@@ -263,6 +338,7 @@ class KiwoomRESTClient:
         exchange: ExchangeType | str = ExchangeType.KRX,
     ) -> OrderResponse:
         """Place a KRX sell order (TR: kt10001)."""
+        self._assert_writable(api_id=TR_ORDER_SELL, path=PATH_ORDER)
         if quantity <= 0:
             raise KiwoomOrderError(f"Order quantity must be > 0, got {quantity}")
         resolved_exchange = self._validate_exchange(exchange)
@@ -293,6 +369,7 @@ class KiwoomRESTClient:
         exchange: ExchangeType | str = ExchangeType.KRX,
     ) -> OrderResponse:
         """Amend an existing KRX order (TR: kt10002)."""
+        self._assert_writable(api_id=TR_ORDER_AMEND, path=PATH_ORDER)
         if not orig_order_no.strip():
             raise KiwoomOrderError("orig_order_no is required for amend_order")
         if quantity <= 0:
@@ -324,6 +401,7 @@ class KiwoomRESTClient:
         exchange: ExchangeType | str = ExchangeType.KRX,
     ) -> OrderResponse:
         """Cancel an existing KRX order (TR: kt10003). quantity=0 cancels remaining qty."""
+        self._assert_writable(api_id=TR_ORDER_CANCEL, path=PATH_ORDER)
         if not orig_order_no.strip():
             raise KiwoomOrderError("orig_order_no is required for cancel_order")
         if quantity < 0:

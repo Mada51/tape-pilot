@@ -13,7 +13,11 @@ from typing import Any
 import websockets
 
 from tape_pilot.kiwoom.auth import KiwoomAuthManager
-from tape_pilot.kiwoom.exceptions import KiwoomWebSocketError, UnsupportedExchangeError
+from tape_pilot.kiwoom.exceptions import (
+    KiwoomWebSocketError,
+    ReadOnlyClientError,
+    UnsupportedExchangeError,
+)
 from tape_pilot.kiwoom.schemas import (
     KIWOOM_CONDITION_EXCHANGE_KRX,
     MAX_ACTIVE_CONDITIONS,
@@ -71,6 +75,7 @@ class KiwoomWSClient:
         *,
         ws_url: str,
         auth: KiwoomAuthManager,
+        read_only: bool = False,
         reconnect_base_seconds: float = 1.0,
         reconnect_max_seconds: float = 30.0,
         ping_interval_seconds: float = 20.0,
@@ -86,6 +91,7 @@ class KiwoomWSClient:
 
         self._ws_url = ws_url
         self._auth = auth
+        self._read_only = read_only
         self._reconnect_base = reconnect_base_seconds
         self._reconnect_max = reconnect_max_seconds
         self._ping_interval = ping_interval_seconds
@@ -126,6 +132,14 @@ class KiwoomWSClient:
         self._connected_event = asyncio.Event()
         self._runner_task: asyncio.Task[None] | None = None
         self._reconnect_count = 0
+
+    @property
+    def ws_url(self) -> str:
+        return self._ws_url
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
 
     @property
     def is_connected(self) -> bool:
@@ -175,6 +189,11 @@ class KiwoomWSClient:
         tr_types: Iterable[str] = (WS_TR_ORDER_FILL, WS_TR_BALANCE),
     ) -> None:
         """Register account-level real-time streams (00 order fills, 04 balances) with item=['']."""
+        if self._read_only:
+            raise ReadOnlyClientError(
+                f"Blocked account stream registration {tuple(tr_types)} on read-only "
+                f"KiwoomWSClient ({self._ws_url})"
+            )
         types_list = sorted({t for t in tr_types})
         new_types = [t for t in types_list if t not in self._account_streams]
         self._account_streams.update(types_list)

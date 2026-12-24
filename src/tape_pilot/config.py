@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import time
 from enum import StrEnum
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import AliasChoices, BaseModel, Field, SecretStr, field_validator, model_validator
@@ -20,12 +21,33 @@ DEFAULT_MOCK_WS_URL = "wss://mockapi.kiwoom.com:10000/api/dostk/websocket"
 DEFAULT_LIVE_WS_URL = "wss://api.kiwoom.com:10000/api/dostk/websocket"
 
 
+def is_real_kiwoom_url(url: str) -> bool:
+    """Return True iff `url` targets the live Kiwoom production host (`api.kiwoom.com`)."""
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    return host == "api.kiwoom.com"
+
+
 class BotMode(StrEnum):
     """Runtime execution mode."""
 
     REPLAY = "replay"
     PAPER = "paper"
     LIVE = "live"
+
+
+class MarketDataSource(StrEnum):
+    """Market data, condition search, and supply telemetry source."""
+
+    PAPER = "paper"
+    REAL_READONLY = "real_readonly"
+
+
+class ExecutionBackend(StrEnum):
+    """Order execution backend for paper/shadow sessions."""
+
+    KIWOOM_PAPER = "kiwoom_paper"
+    VIRTUAL = "virtual"
 
 
 class LLMProviderType(StrEnum):
@@ -188,10 +210,32 @@ class ProgramSupplyConfig(BaseModel):
     enabled: bool = True
     poll_interval_seconds: float = Field(default=25.0, ge=5.0, le=300.0)
     symbol_poll_pacing_seconds: float = Field(default=0.40, ge=0.0, le=10.0)
-    fetch_sector_program_detail: bool = False
+    fetch_sector_program_detail: bool | None = None
     block_on_net_sell_surge: bool = True
     net_sell_surge_5m_krw: int = Field(default=-1_000_000_000, le=0)
     stale_seconds: float = Field(default=120.0, ge=15.0, le=3600.0)
+
+    def is_ka10010_enabled(
+        self,
+        market_data_source: MarketDataSource = MarketDataSource.PAPER,
+    ) -> bool:
+        """Auto-enable ka10010 arb/non-arb lookup on real_readonly, keep disabled on paper."""
+        if self.fetch_sector_program_detail is not None:
+            return self.fetch_sector_program_detail
+        return market_data_source == MarketDataSource.REAL_READONLY
+
+
+class KiwoomConfig(BaseModel):
+    """Dual-Client market data source and global REST minimum request pacing intervals."""
+
+    market_data_source: MarketDataSource = MarketDataSource.PAPER
+    mock_min_request_interval_sec: float = Field(default=0.50, ge=0.0, le=10.0)
+    real_min_request_interval_sec: float = Field(default=0.25, ge=0.0, le=10.0)
+
+    def min_request_interval_for_url(self, base_url: str) -> float:
+        if is_real_kiwoom_url(base_url):
+            return self.real_min_request_interval_sec
+        return self.mock_min_request_interval_sec
 
 
 class TelemetryConfig(BaseModel):
@@ -420,8 +464,9 @@ class RiskConfig(BaseModel):
 
 
 class ExecutionConfig(BaseModel):
-    """Broker simulation fee/tax rates and daily journal export directory."""
+    """Order execution backend, simulation fee/tax rates, and daily journal export directory."""
 
+    backend: ExecutionBackend = ExecutionBackend.KIWOOM_PAPER
     buy_fee_rate: float = Field(default=0.00015, ge=0.0, le=0.05)
     sell_fee_rate: float = Field(default=0.00015, ge=0.0, le=0.05)
     sell_tax_rate: float = Field(default=0.0018, ge=0.0, le=0.05)
@@ -461,6 +506,7 @@ class StrategyConfig(BaseModel):
     market_data: MarketDataConfig = Field(default_factory=MarketDataConfig)
     market_regime: MarketRegimeConfig = Field(default_factory=MarketRegimeConfig)
     program_supply: ProgramSupplyConfig = Field(default_factory=ProgramSupplyConfig)
+    kiwoom: KiwoomConfig = Field(default_factory=KiwoomConfig)
     telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     triggers: TriggerConfig = Field(default_factory=TriggerConfig)
@@ -505,10 +551,14 @@ class AppSettings(BaseSettings):
     log_format: LogFormat = LogFormat.CONSOLE
     log_file_path: Path | None = None
 
-    # Kiwoom REST & WebSocket credentials/settings
+    # Kiwoom REST & WebSocket credentials/settings (primary trade/paper keys)
     kiwoom_app_key: SecretStr = SecretStr("")
     kiwoom_app_secret: SecretStr = SecretStr("")
     kiwoom_account_no: SecretStr = SecretStr("")
+    # Optional Dual-Client read-only data credentials (real | paper; blank inherits strategy.yaml)
+    kiwoom_data_app_key: SecretStr = SecretStr("")
+    kiwoom_data_app_secret: SecretStr = SecretStr("")
+    kiwoom_data_env: str = ""
     kiwoom_rest_base_url: str = ""
     kiwoom_ws_url: str = ""
     kiwoom_exchange: ExchangeType = ExchangeType.KRX
@@ -547,6 +597,16 @@ class AppSettings(BaseSettings):
             return None
         return value
 
+    @field_validator("kiwoom_data_env", mode="before")
+    @classmethod
+    def _normalize_data_env(cls, value: object) -> str:
+        if value is None:
+            return ""
+        cleaned = str(value).strip().lower()
+        if cleaned not in ("", "paper", "real"):
+            raise ValueError(f"KIWOOM_DATA_ENV must be '', 'paper', or 'real'; got {value!r}")
+        return cleaned
+
     @model_validator(mode="after")
     def _validate_safety_guards(self) -> AppSettings:
         if self.bot_mode == BotMode.LIVE and self.confirm_live_trading != "YES":
@@ -578,18 +638,87 @@ class AppSettings(BaseSettings):
         return DEFAULT_MOCK_WS_URL
 
     @property
+    def has_dedicated_data_credentials(self) -> bool:
+        return bool(
+            self.kiwoom_data_app_key.get_secret_value().strip()
+            and self.kiwoom_data_app_secret.get_secret_value().strip()
+        )
+
+    def effective_market_data_source(
+        self,
+        strategy: StrategyConfig | None = None,
+    ) -> MarketDataSource:
+        """Resolve effective market data source (`KIWOOM_DATA_ENV` overrides `strategy.kiwoom`)."""
+        if self.kiwoom_data_env == "real":
+            return MarketDataSource.REAL_READONLY
+        if self.kiwoom_data_env == "paper":
+            return MarketDataSource.PAPER
+        if strategy is not None:
+            return strategy.kiwoom.market_data_source
+        return MarketDataSource.PAPER
+
+    def resolve_data_credentials(
+        self,
+        data_source: MarketDataSource,
+    ) -> tuple[str, str]:
+        """Resolve (app_key, app_secret) for the market-data client with single-key paper fallback."""
+        data_key = self.kiwoom_data_app_key.get_secret_value().strip()
+        data_secret = self.kiwoom_data_app_secret.get_secret_value().strip()
+        if data_key and data_secret:
+            return data_key, data_secret
+
+        primary_key = self.kiwoom_app_key.get_secret_value().strip()
+        primary_secret = self.kiwoom_app_secret.get_secret_value().strip()
+        if data_source == MarketDataSource.REAL_READONLY and self.bot_mode != BotMode.LIVE:
+            raise ValueError(
+                "KIWOOM_DATA_APP_KEY and KIWOOM_DATA_APP_SECRET are required when "
+                "market_data_source=real_readonly in non-live mode"
+            )
+        return primary_key, primary_secret
+
+    def resolve_data_urls(
+        self,
+        data_source: MarketDataSource,
+    ) -> tuple[str, str]:
+        """Resolve (rest_base_url, ws_url) for the market-data client."""
+        if data_source == MarketDataSource.REAL_READONLY:
+            return DEFAULT_LIVE_REST_URL, DEFAULT_LIVE_WS_URL
+        return self.effective_kiwoom_rest_url, self.effective_kiwoom_ws_url
+
+    @property
     def effective_openai_base_url(self) -> str:
         if self.ollama_base_url.strip():
             return self.ollama_base_url.strip().rstrip("/")
         return self.openai_base_url.strip().rstrip("/")
 
-    def validate_runtime_credentials(self) -> None:
+    def validate_runtime_credentials(
+        self,
+        *,
+        strategy: StrategyConfig | None = None,
+    ) -> None:
         """Verify required secrets exist before starting live/paper external connections."""
         if self.bot_mode in (BotMode.PAPER, BotMode.LIVE):
-            if not self.kiwoom_app_key.get_secret_value().strip():
-                raise ValueError("KIWOOM_APP_KEY is required for paper/live mode")
-            if not self.kiwoom_app_secret.get_secret_value().strip():
-                raise ValueError("KIWOOM_APP_SECRET is required for paper/live mode")
+            data_source = self.effective_market_data_source(strategy)
+            backend = (
+                strategy.execution.backend
+                if strategy is not None
+                else ExecutionBackend.KIWOOM_PAPER
+            )
+            needs_trade_creds = self.bot_mode == BotMode.LIVE or backend != ExecutionBackend.VIRTUAL
+            if needs_trade_creds:
+                if not self.kiwoom_app_key.get_secret_value().strip():
+                    raise ValueError("KIWOOM_APP_KEY is required for paper/live mode")
+                if not self.kiwoom_app_secret.get_secret_value().strip():
+                    raise ValueError("KIWOOM_APP_SECRET is required for paper/live mode")
+
+            data_key, data_secret = self.resolve_data_credentials(data_source)
+            if not data_key:
+                raise ValueError("KIWOOM_DATA_APP_KEY (or KIWOOM_APP_KEY) is required for market data")
+            if not data_secret:
+                raise ValueError(
+                    "KIWOOM_DATA_APP_SECRET (or KIWOOM_APP_SECRET) is required for market data"
+                )
+
         if (
             self.llm_provider == LLMProviderType.GEMINI
             and not self.gemini_api_key.get_secret_value().strip()

@@ -155,9 +155,18 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
 
     assert strategy.program_supply.enabled is True
     assert strategy.program_supply.symbol_poll_pacing_seconds == pytest.approx(0.40)
-    assert strategy.program_supply.fetch_sector_program_detail is False
+    assert strategy.program_supply.fetch_sector_program_detail is None
+    from tape_pilot.config import ExecutionBackend, MarketDataSource
+
+    assert strategy.program_supply.is_ka10010_enabled(MarketDataSource.PAPER) is False
+    assert strategy.program_supply.is_ka10010_enabled(MarketDataSource.REAL_READONLY) is True
     assert strategy.program_supply.block_on_net_sell_surge is True
     assert strategy.program_supply.net_sell_surge_5m_krw == -1_000_000_000
+
+    assert strategy.kiwoom.market_data_source == MarketDataSource.PAPER
+    assert strategy.kiwoom.mock_min_request_interval_sec == pytest.approx(0.50)
+    assert strategy.kiwoom.real_min_request_interval_sec == pytest.approx(0.25)
+    assert strategy.execution.backend == ExecutionBackend.KIWOOM_PAPER
 
     assert strategy.telemetry.record_blocked_signals is True
     assert strategy.telemetry.blocked_signal_sample_interval_sec == pytest.approx(5.0)

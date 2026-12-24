@@ -6,6 +6,7 @@
     badgeMode: document.getElementById("badge-mode"),
     badgePreset: document.getElementById("badge-preset"),
     wsStatus: document.getElementById("ws-status"),
+    topologyInfo: document.getElementById("topology-info"),
     activeConditions: document.getElementById("active-conditions"),
     llmInfo: document.getElementById("llm-info"),
     circuitBreaker: document.getElementById("circuit-breaker"),
@@ -95,6 +96,14 @@
     } else {
       el.wsStatus.textContent = "WS: 미연결";
       el.wsStatus.className = "meta-chip warn";
+    }
+
+    if (el.topologyInfo) {
+      const src = status.market_data_source || "-";
+      const exec = status.execution_backend || "-";
+      el.topologyInfo.textContent = `데이터: ${src} · 실행: ${exec}`;
+      el.topologyInfo.className =
+        src === "real_readonly" || exec === "virtual" ? "meta-chip ok" : "meta-chip";
     }
 
     const conds = Array.isArray(status.active_conditions) ? status.active_conditions : [];

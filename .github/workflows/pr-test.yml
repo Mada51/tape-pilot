@@ -41,6 +41,14 @@ on:
         type: string
         required: false
         default: data/replays/sample_all_scenarios.jsonl
+      data_source:
+        description: "Kiwoom remote probe data source (paper | real_readonly)"
+        type: choice
+        required: false
+        default: paper
+        options:
+          - paper
+          - real_readonly
 
 permissions:
   contents: read
@@ -237,8 +245,11 @@ jobs:
         (inputs.test_mode == 'remote-kiwoom-probe' || inputs.test_mode == 'remote-all')) ||
       (github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
-        ((github.event.action == 'labeled' && github.event.label.name == 'run-kiwoom-probe') ||
-         (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-kiwoom-probe'))))
+        ((github.event.action == 'labeled' &&
+          (github.event.label.name == 'run-kiwoom-probe' || github.event.label.name == 'run-real-readonly-probe')) ||
+         (github.event.action != 'labeled' &&
+          (contains(github.event.pull_request.labels.*.name, 'run-kiwoom-probe') ||
+           contains(github.event.pull_request.labels.*.name, 'run-real-readonly-probe')))))
     runs-on: ubuntu-24.04
     steps:
       - name: Verify Lightsail SSH secrets
@@ -307,10 +318,15 @@ jobs:
           THINKING_LEVEL: ${{ inputs.thinking_level || 'low' }}
           LLM_MODEL: ${{ inputs.llm_model || '' }}
           REPLAY_FILE: ${{ inputs.replay_file || 'data/replays/sample_all_scenarios.jsonl' }}
+          DATA_SOURCE: ${{ (github.event_name == 'pull_request' && ((github.event.action == 'labeled' && github.event.label.name == 'run-real-readonly-probe') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-real-readonly-probe')))) && 'real_readonly' || inputs.data_source || 'paper' }}
         run: |
           set -euo pipefail
           if [[ ! "${RUN_ID}" =~ ^[0-9]+$ ]]; then
             echo "::error::Invalid RUN_ID format: ${RUN_ID}"
+            exit 1
+          fi
+          if [[ "${DATA_SOURCE}" != "paper" && "${DATA_SOURCE}" != "real_readonly" ]]; then
+            echo "::error::Invalid DATA_SOURCE: ${DATA_SOURCE}"
             exit 1
           fi
 
@@ -355,8 +371,8 @@ jobs:
             | ssh "${SSH_OPTS[@]}" "${LIGHTSAIL_USER}@${LIGHTSAIL_HOST}" \
               "rm -rf '${REMOTE_TMP}' && mkdir -p '${REMOTE_TMP}' && tar -xzf - -C '${REMOTE_TMP}'"
 
-          echo "[remote-probe] Executing isolated probes on Lightsail..."
-          REMOTE_CMD="bash -s -- $(printf '%q ' "${REMOTE_TMP}" "${TEST_MODE}" "${THINKING_LEVEL}" "${LLM_MODEL}" "${REPLAY_FILE}")"
+          echo "[remote-probe] Executing isolated probes on Lightsail (data_source=${DATA_SOURCE})..."
+          REMOTE_CMD="bash -s -- $(printf '%q ' "${REMOTE_TMP}" "${TEST_MODE}" "${THINKING_LEVEL}" "${LLM_MODEL}" "${REPLAY_FILE}" "${DATA_SOURCE}")"
           ssh "${SSH_OPTS[@]}" "${LIGHTSAIL_USER}@${LIGHTSAIL_HOST}" \
             "${REMOTE_CMD}" \
             <<'REMOTE_EOF' | tee remote_probe_output.txt
@@ -366,6 +382,7 @@ jobs:
           THINKING_LEVEL="$3"
           LLM_MODEL="$4"
           REPLAY_FILE="$5"
+          DATA_SOURCE="$6"
 
           PROD_DIR="/home/ubuntu/tape-pilot"
           VENV_PY="${PROD_DIR}/.venv/bin/python"
@@ -400,8 +417,9 @@ jobs:
           "${VENV_PY}" "${LLM_ARGS[@]}"
 
           echo ""
-          echo "=== [2/2] Remote Kiwoom Paper Probe (probe_kiwoom_paper.py, secrets masked) ==="
+          echo "=== [2/2] Remote Kiwoom Probe (probe_kiwoom_paper.py --data-source ${DATA_SOURCE}, secrets masked) ==="
           "${VENV_PY}" scripts/probe_kiwoom_paper.py \
+            --data-source "${DATA_SOURCE}" \
             --symbol 005930 \
             --condition TAPE_EARLY_BREAK \
             --packets 3 \
@@ -425,6 +443,7 @@ jobs:
         env:
           TEST_MODE: ${{ inputs.test_mode || 'remote-kiwoom-probe' }}
           THINKING_LEVEL: ${{ inputs.thinking_level || 'low' }}
+          DATA_SOURCE: ${{ (github.event_name == 'pull_request' && ((github.event.action == 'labeled' && github.event.label.name == 'run-real-readonly-probe') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-real-readonly-probe')))) && 'real_readonly' || inputs.data_source || 'paper' }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -432,6 +451,7 @@ jobs:
             echo "## Remote Lightsail Probe Report (Masked)"
             echo ""
             echo "- **Mode**: \`${TEST_MODE}\`"
+            echo "- **Data Source**: \`${DATA_SOURCE}\`"
             echo "- **Thinking Level**: \`${THINKING_LEVEL}\`"
             echo "- **Isolated Temp Dir**: \`/tmp/tape-pilot-pr-test-${RUN_ID}\` (auto-cleaned via \`trap\`)"
             echo ""
