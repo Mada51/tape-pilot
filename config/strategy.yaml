@@ -78,10 +78,16 @@ program_supply:
   enabled: true                          # 종목별 프로그램 순매수 비동기 캐시 활성화 (ka90008 우선, ka90004 폴백)
   poll_interval_seconds: 25.0            # 20~30초 주기 비동기 폴링
   symbol_poll_pacing_seconds: 0.40       # 종목별 ka90008 순차 호출 최소 간격 (초; HTTP 429 연속 발생 방지)
-  fetch_sector_program_detail: false     # ka10010 차익/비차익 상세 조회 (모의서버 빈 문자열 응답 -> 기본 비활성)
+  fetch_sector_program_detail: null      # null(자동): real_readonly 시 ka10010 차익/비차익 자동 활성, paper 시 비활성 (true/false 강제 가능)
   block_on_net_sell_surge: true          # 최근 5분 프로그램 대규모 순매도 전환 시 신규 진입 차단
   net_sell_surge_5m_krw: -1000000000     # 5분 순매수 증감 <= -10억원 시 진입 차단 (0이면 차단 비활성화)
   stale_seconds: 120.0                   # 데이터 지연/미지원 시 UNKNOWN 안전 폴백(fail-open)
+
+kiwoom:
+  # 시세·조건식·수급 조회 소스: paper (기본, 모의 단일키) | real_readonly (실계좌 Read-Only 물리적 차단)
+  market_data_source: paper
+  mock_min_request_interval_sec: 0.50    # 모의서버(mockapi) 전역 최소 REST 호출 간격 (초; HTTP 429 방지)
+  real_min_request_interval_sec: 0.25    # 실서버(api.kiwoom.com) 전역 최소 REST 호출 간격 (초)
 
 telemetry:
   record_blocked_signals: true           # Stage-1 주요 차단 시그널 SQLite blocked_signals 샘플링 저장 (PR #7용)
@@ -175,8 +181,10 @@ risk:
   unfilled_order_timeout_seconds: 10     # 지정가 미체결 자동 취소 대기 시간 (초)
 
 execution:
+  # 주문 실행 백엔드: kiwoom_paper (기본, 키움 모의/실전 브로커) | virtual (실시간 0B/0D 호가 기반 로컬 가상체결 Shadow 모드)
+  backend: kiwoom_paper
   buy_fee_rate: 0.00015                  # 매수 수수료율 (0.015%)
   sell_fee_rate: 0.00015                 # 매도 수수료율 (0.015%)
   sell_tax_rate: 0.0018                  # 매도 증권거래세율 (0.18%, KRX 기준)
-  initial_paper_cash_krw: 10000000       # ReplayPaperBroker 초기 가상 예수금 (1,000만원)
+  initial_paper_cash_krw: 10000000       # Replay 및 virtual Shadow 초기 가상 예수금 (1,000만원)
   export_dir: "exports"                  # 일별 매매 일지 CSV 저장 폴더

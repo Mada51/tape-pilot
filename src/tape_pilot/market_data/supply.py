@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
-from tape_pilot.config import ProgramSupplyConfig
+from tape_pilot.config import MarketDataSource, ProgramSupplyConfig
 from tape_pilot.kiwoom.exceptions import KiwoomRateLimitError
 from tape_pilot.kiwoom.schemas import normalize_kiwoom_numeric_str, parse_signed_million_krw
 from tape_pilot.models.market import ProgramSupplySnapshot, SupplyStatus
@@ -53,10 +53,12 @@ class ProgramSupplyCache:
         config: ProgramSupplyConfig | None = None,
         rest_client: Any | None = None,
         *,
+        market_data_source: MarketDataSource = MarketDataSource.PAPER,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._config = config or ProgramSupplyConfig()
         self._rest_client = rest_client
+        self._market_data_source = market_data_source
         self._sleep = sleep
         self._poll_lock = asyncio.Lock()
         self._snapshots: dict[str, ProgramSupplySnapshot] = {}
@@ -69,6 +71,15 @@ class ProgramSupplyCache:
     @property
     def config(self) -> ProgramSupplyConfig:
         return self._config
+
+    @property
+    def market_data_source(self) -> MarketDataSource:
+        return self._market_data_source
+
+    @property
+    def effective_fetch_ka10010(self) -> bool:
+        """True when ka10010 (arb/non-arb detail) should be fetched for the active data source."""
+        return self._config.is_ka10010_enabled(self._market_data_source)
 
     def should_poll(self, now: datetime | None = None) -> bool:
         """Return True when the polling interval has elapsed."""
@@ -340,12 +351,16 @@ class ProgramSupplyCache:
             arb_krw = parse_signed_million_krw(latest_row.get("dfrt_trst_netprps_amt"))
 
         if (
-            self._config.fetch_sector_program_detail
-            and non_arb_krw is None
+            self.effective_fetch_ka10010
+            and (non_arb_krw is None or arb_krw is None)
             and not self._ka10010_unavailable
             and hasattr(self._rest_client, "get_sector_program_flow")
         ):
-            arb_krw, non_arb_krw = await self._try_fetch_ka10010(symbol)
+            fetched_arb, fetched_non_arb = await self._try_fetch_ka10010(symbol)
+            if arb_krw is None:
+                arb_krw = fetched_arb
+            if non_arb_krw is None:
+                non_arb_krw = fetched_non_arb
 
         return (
             self.record_observation(
@@ -363,7 +378,13 @@ class ProgramSupplyCache:
     async def _try_fetch_ka10010(self, symbol: str) -> tuple[int | None, int | None]:
         try:
             data = await self._rest_client.get_sector_program_flow(symbol=symbol)
-        except Exception:
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                logger.warning(
+                    "ProgramSupplyCache hit HTTP 429 on ka10010(%s); skipping detail for this cycle",
+                    symbol,
+                )
+                return None, None
             self._ka10010_unavailable = True
             return None, None
         if not isinstance(data, dict):

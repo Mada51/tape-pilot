@@ -23,6 +23,10 @@ class KiwoomOrderError(KiwoomError):
     """Raised on invalid order parameters or order rejection."""
 
 
+class ReadOnlyClientError(KiwoomError):
+    """Raised when a read_only=True Kiwoom client attempts an order or account-mutation call."""
+
+
 class KiwoomAPIError(KiwoomError):
     """Raised when Kiwoom REST returns a non-zero return_code or HTTP error."""
 

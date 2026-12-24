@@ -216,6 +216,7 @@ async def test_429_retries_with_backoff_then_raises_on_exhaustion() -> None:
             base_url="https://mockapi.kiwoom.com",
             auth=_make_auth(http),
             rate_limiter=limiter,
+            min_request_interval_sec=0.0,
             max_429_retries=2,
             retry_base_seconds=0.25,
             http_client=http,

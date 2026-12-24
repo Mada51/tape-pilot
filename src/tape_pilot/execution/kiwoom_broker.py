@@ -10,9 +10,13 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 
-from tape_pilot.config import StrategyConfig
+from tape_pilot.config import StrategyConfig, is_real_kiwoom_url
 from tape_pilot.execution.broker import BaseBroker, FillCallback, PositionClosedCallback
-from tape_pilot.kiwoom.exceptions import KiwoomOrderError, UnsupportedExchangeError
+from tape_pilot.kiwoom.exceptions import (
+    KiwoomOrderError,
+    ReadOnlyClientError,
+    UnsupportedExchangeError,
+)
 from tape_pilot.kiwoom.rest_client import KiwoomRESTClient
 from tape_pilot.kiwoom.schemas import (
     parse_padded_float,
@@ -67,9 +71,33 @@ class KiwoomBroker(BaseBroker):
         rest_client: KiwoomRESTClient,
         position_monitor: PositionMonitor,
         ws_client: KiwoomWSClient | None = None,
+        allow_live_url: bool = False,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         balance_post_close_grace_seconds: float = 5.0,
     ) -> None:
+        # Fail-fast safety barrier: never attach order broker to read-only client or live api.kiwoom.com in non-live mode
+        if getattr(rest_client, "read_only", False):
+            raise ReadOnlyClientError(
+                "KiwoomBroker cannot use a read_only=True KiwoomRESTClient for order execution"
+            )
+        rest_url = str(getattr(rest_client, "base_url", "") or "")
+        if not allow_live_url and rest_url and is_real_kiwoom_url(rest_url):
+            raise KiwoomOrderError(
+                f"Fail-fast safety block: KiwoomBroker refused live URL {rest_url!r} "
+                "(only permitted when BOT_MODE=live with CONFIRM_LIVE_TRADING=YES)"
+            )
+        if ws_client is not None:
+            if getattr(ws_client, "read_only", False):
+                raise ReadOnlyClientError(
+                    "KiwoomBroker cannot use a read_only=True KiwoomWSClient for order streams"
+                )
+            ws_url = str(getattr(ws_client, "ws_url", "") or "")
+            if not allow_live_url and ws_url and is_real_kiwoom_url(ws_url):
+                raise KiwoomOrderError(
+                    f"Fail-fast safety block: KiwoomBroker refused live WS URL {ws_url!r} "
+                    "(only permitted when BOT_MODE=live with CONFIRM_LIVE_TRADING=YES)"
+                )
+
         self._strategy = strategy
         self._rest = rest_client
         self._ws = ws_client

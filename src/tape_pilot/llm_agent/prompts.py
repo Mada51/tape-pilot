@@ -233,8 +233,14 @@ def format_multifactor_summary(snapshot: FeatureSnapshot) -> str:
     if s is None or s.status != SupplyStatus.AVAILABLE or s.is_stale:
         line_supply = "[수급] 프로그램=UNKNOWN, 비차익=UNKNOWN, 최근5m증감=UNKNOWN"
     else:
+        arb_part = (
+            f"차익={_format_krw_eok(s.arb_net_buy_krw)}, "
+            if s.arb_net_buy_krw is not None
+            else ""
+        )
         line_supply = (
             f"[수급] 프로그램={_format_krw_eok(s.program_net_buy_krw)}, "
+            f"{arb_part}"
             f"비차익={_format_krw_eok(s.non_arb_net_buy_krw)}, "
             f"최근5m증감={_format_krw_eok(s.program_delta_5m_krw)}"
         )

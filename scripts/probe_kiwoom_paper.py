@@ -34,16 +34,22 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from tape_pilot.config import AppSettings, BotMode  # noqa: E402
+from tape_pilot.config import AppSettings, BotMode, MarketDataSource  # noqa: E402
+from tape_pilot.kiwoom.exceptions import ReadOnlyClientError  # noqa: E402
 from tape_pilot.kiwoom.schemas import (  # noqa: E402
     PATH_ACCOUNT,
     PATH_MRKCOND,
     PATH_OAUTH_TOKEN,
+    PATH_ORDER,
     PATH_RANKING,
     PATH_SECT,
     PATH_STKINFO,
     TR_ACCOUNT_DEPOSIT,
     TR_ACCOUNT_HOLDINGS,
+    TR_ORDER_AMEND,
+    TR_ORDER_BUY,
+    TR_ORDER_CANCEL,
+    TR_ORDER_SELL,
     TR_PROGRAM_STATUS,
     TR_RANKING_TRADING_VALUE,
     TR_SECTOR_INDEX,
@@ -64,10 +70,16 @@ from tape_pilot.kiwoom.schemas import (  # noqa: E402
     build_ws_login_frame,
     build_ws_register_frame,
     is_success_return_code,
+    normalize_kiwoom_numeric_str,
     normalize_symbol,
+    parse_signed_million_krw,
     parse_ws_condition_list,
     parse_ws_orderbook,
     parse_ws_trade_tick,
+)
+
+_BLOCKED_PROBE_TRS = frozenset(
+    {TR_ORDER_BUY, TR_ORDER_SELL, TR_ORDER_AMEND, TR_ORDER_CANCEL}
 )
 
 _KST = timezone(timedelta(hours=9))
@@ -184,7 +196,13 @@ async def _post_rest_probe(
     secrets: list[str],
     out: TextIO,
     label: str,
+    extra_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    norm_path = path.strip().rstrip("/").lower()
+    if api_id.strip().lower() in _BLOCKED_PROBE_TRS or norm_path == PATH_ORDER or norm_path.startswith(f"{PATH_ORDER}/"):
+        raise ReadOnlyClientError(
+            f"probe_kiwoom_paper.py refuses order/mutation call api_id={api_id!r}, path={path!r}"
+        )
     url = path if http.base_url.host else f"{base_url.rstrip('/')}{path}"
     headers = {
         "api-id": api_id,
@@ -197,13 +215,24 @@ async def _post_rest_probe(
             body: Any = response.json()
         except ValueError:
             body = {"raw_text": response.text[:300]}
-        summary = {
+        summary: dict[str, Any] = {
             "http_status": response.status_code,
             "api_id": api_id,
             "path": path,
             "request_payload": payload,
             "response": summarize_json_payload(body, secret_values=secrets, max_list_items=2),
         }
+        if extra_fields:
+            summary.update(extra_fields)
+        if api_id == TR_SECTOR_PROGRAM and isinstance(body, dict):
+            raw_arb = normalize_kiwoom_numeric_str(body.get("dfrt_trst_netprps_amt"))
+            raw_non_arb = normalize_kiwoom_numeric_str(body.get("ndiffpro_trst_netprps_amt"))
+            summary["parsed_ka10010_krw"] = {
+                "arb_net_buy_krw": parse_signed_million_krw(raw_arb) if raw_arb else None,
+                "non_arb_net_buy_krw": (
+                    parse_signed_million_krw(raw_non_arb) if raw_non_arb else None
+                ),
+            }
     except httpx.HTTPError as exc:
         summary = {
             "api_id": api_id,
@@ -388,37 +417,66 @@ async def run_probe(
     target_condition: str = "TAPE_EARLY_BREAK",
     target_packets: int = 3,
     ws_timeout_seconds: float = 20.0,
+    data_source: str | MarketDataSource = MarketDataSource.PAPER,
     http_client: httpx.AsyncClient | None = None,
     ws_connect_fn: Callable[..., Any] = websockets.connect,
     out: TextIO = sys.stdout,
 ) -> dict[str, Any]:
-    """Execute the paper account probe (OAuth, kt00001/kt00018/ka10032, WS LOGIN/CNSRLST/0B/0D)."""
+    """Execute read-only Kiwoom probe for paper account or real_readonly market-data account.
+
+    - `data_source="paper"`: probes mockapi.kiwoom.com (OAuth, kt00001/kt00018/ka10032/ka20001/
+      ka10001/ka90008/ka90004/ka10010, WS LOGIN/CNSRLST/0B/0D).
+    - `data_source="real_readonly"`: strictly read-only probe against api.kiwoom.com using
+      KIWOOM_DATA_APP_KEY/SECRET (OAuth, ka20001/ka10001/ka90008/ka10010, WS LOGIN/CNSRLST/0B/0D;
+      ZERO order or account-balance TRs, ZERO 00/04 account streams).
+    """
+    resolved_source = (
+        data_source
+        if isinstance(data_source, MarketDataSource)
+        else MarketDataSource(str(data_source).strip().lower())
+    )
     if settings.bot_mode == BotMode.LIVE:
         raise ValueError(
-            "probe_kiwoom_paper.py is restricted to paper/mock testing; refusing BOT_MODE=live"
+            "probe_kiwoom_paper.py is restricted to read-only / paper testing; refusing BOT_MODE=live"
         )
 
-    app_key = settings.kiwoom_app_key.get_secret_value().strip()
-    app_secret = settings.kiwoom_app_secret.get_secret_value().strip()
-    account_no = settings.kiwoom_account_no.get_secret_value().strip()
-    if not app_key or not app_secret:
-        raise ValueError("KIWOOM_APP_KEY and KIWOOM_APP_SECRET must be set in .env")
+    is_real_readonly = resolved_source == MarketDataSource.REAL_READONLY
+    if is_real_readonly:
+        app_key, app_secret = settings.resolve_data_credentials(MarketDataSource.REAL_READONLY)
+        rest_base, ws_url = settings.resolve_data_urls(MarketDataSource.REAL_READONLY)
+    else:
+        app_key = settings.kiwoom_app_key.get_secret_value().strip()
+        app_secret = settings.kiwoom_app_secret.get_secret_value().strip()
+        if not app_key or not app_secret:
+            raise ValueError("KIWOOM_APP_KEY and KIWOOM_APP_SECRET must be set in .env")
+        rest_base = settings.effective_kiwoom_rest_url
+        ws_url = settings.effective_kiwoom_ws_url
 
+    # Mask ALL configured credentials (both primary and data keys + account number)
     secrets: list[str] = [app_key, app_secret]
-    if account_no:
-        secrets.append(account_no)
-        digits_only = account_no.replace("-", "")
-        if digits_only:
-            secrets.append(digits_only)
-
-    rest_base = settings.effective_kiwoom_rest_url
-    ws_url = settings.effective_kiwoom_ws_url
+    for extra in (
+        settings.kiwoom_app_key.get_secret_value().strip(),
+        settings.kiwoom_app_secret.get_secret_value().strip(),
+        settings.kiwoom_data_app_key.get_secret_value().strip(),
+        settings.kiwoom_data_app_secret.get_secret_value().strip(),
+        settings.kiwoom_account_no.get_secret_value().strip(),
+    ):
+        if extra:
+            secrets.append(extra)
+            digits_only = extra.replace("-", "")
+            if digits_only:
+                secrets.append(digits_only)
 
     owned_http = http_client is None
+    pacing_sec = (0.30 if is_real_readonly else 0.55) if owned_http else 0.0
     http = http_client or httpx.AsyncClient(
         base_url=rest_base,
         timeout=settings.kiwoom_http_timeout_seconds,
     )
+
+    async def _pace() -> None:
+        if pacing_sec > 0.0:
+            await asyncio.sleep(pacing_sec)
 
     try:
         # Step 1: OAuth Token Issuance
@@ -438,56 +496,77 @@ async def run_probe(
             secrets.append(access_token)
 
         step1 = {
+            "data_source": resolved_source.value,
+            "read_only": True,
+            "rest_base_url": rest_base,
+            "ws_url": ws_url,
             "http_status": token_resp.status_code,
             "path": PATH_OAUTH_TOKEN,
             "token_issued": bool(access_token),
             "response": summarize_json_payload(token_json, secret_values=secrets),
         }
-        _emit(out, "Step 1: OAuth Token Issuance (/oauth2/token)", step1)
+        _emit(
+            out,
+            f"Step 1: OAuth Token Issuance (/oauth2/token, data_source={resolved_source.value})",
+            step1,
+        )
 
         if not access_token:
-            return {"token_ok": False, "step1": step1}
+            return {
+                "data_source": resolved_source.value,
+                "read_only": True,
+                "token_ok": False,
+                "step1": step1,
+            }
 
-        # Step 2: kt00001 (예수금/계좌조회)
-        step2 = await _post_rest_probe(
-            http=http,
-            base_url=rest_base,
-            path=PATH_ACCOUNT,
-            api_id=TR_ACCOUNT_DEPOSIT,
-            token=access_token,
-            payload=build_account_deposit_payload(),
-            secrets=secrets,
-            out=out,
-            label="Step 2: Account Deposit (kt00001)",
-        )
+        step2: dict[str, Any] | None = None
+        step3: dict[str, Any] | None = None
+        step4: dict[str, Any] | None = None
+        if not is_real_readonly:
+            # Step 2: kt00001 (예수금/계좌조회 - paper only)
+            await _pace()
+            step2 = await _post_rest_probe(
+                http=http,
+                base_url=rest_base,
+                path=PATH_ACCOUNT,
+                api_id=TR_ACCOUNT_DEPOSIT,
+                token=access_token,
+                payload=build_account_deposit_payload(),
+                secrets=secrets,
+                out=out,
+                label="Step 2: Account Deposit (kt00001)",
+            )
 
-        # Step 3: kt00018 (계좌평가잔고내역)
-        step3 = await _post_rest_probe(
-            http=http,
-            base_url=rest_base,
-            path=PATH_ACCOUNT,
-            api_id=TR_ACCOUNT_HOLDINGS,
-            token=access_token,
-            payload=build_account_holdings_payload(),
-            secrets=secrets,
-            out=out,
-            label="Step 3: Account Holdings (kt00018)",
-        )
+            # Step 3: kt00018 (계좌평가잔고내역 - paper only)
+            await _pace()
+            step3 = await _post_rest_probe(
+                http=http,
+                base_url=rest_base,
+                path=PATH_ACCOUNT,
+                api_id=TR_ACCOUNT_HOLDINGS,
+                token=access_token,
+                payload=build_account_holdings_payload(),
+                secrets=secrets,
+                out=out,
+                label="Step 3: Account Holdings (kt00018)",
+            )
 
-        # Step 4: ka10032 (거래대금 상위)
-        step4 = await _post_rest_probe(
-            http=http,
-            base_url=rest_base,
-            path=PATH_RANKING,
-            api_id=TR_RANKING_TRADING_VALUE,
-            token=access_token,
-            payload=build_trading_value_ranking_payload(),
-            secrets=secrets,
-            out=out,
-            label="Step 4: Top Trading Value Ranking (ka10032)",
-        )
+            # Step 4: ka10032 (거래대금 상위 - paper only)
+            await _pace()
+            step4 = await _post_rest_probe(
+                http=http,
+                base_url=rest_base,
+                path=PATH_RANKING,
+                api_id=TR_RANKING_TRADING_VALUE,
+                token=access_token,
+                payload=build_trading_value_ranking_payload(),
+                secrets=secrets,
+                out=out,
+                label="Step 4: Top Trading Value Ranking (ka10032)",
+            )
 
         # Step 4-B: Market Regime Probe (ka20001 KOSPI200 + ka10001 KODEX200 069500 proxy)
+        await _pace()
         step4b_ka20001 = await _post_rest_probe(
             http=http,
             base_url=rest_base,
@@ -499,6 +578,7 @@ async def run_probe(
             out=out,
             label="Step 4-B1: Market Regime Index - KOSPI200 (ka20001)",
         )
+        await _pace()
         step4b_ka10001 = await _post_rest_probe(
             http=http,
             base_url=rest_base,
@@ -511,9 +591,10 @@ async def run_probe(
             label="Step 4-B2: Market Regime Proxy ETF - KODEX200 069500 (ka10001)",
         )
 
-        # Step 4-C: Program Supply Probe (ka90008 per-symbol + ka90004 market-wide + ka10010 non-arb)
+        # Step 4-C: Program Supply Probe (ka90008 per-symbol + optional ka90004 + ka10010 arb/non-arb)
         kst_date = datetime.now(_KST).strftime("%Y%m%d")
         norm_sym = normalize_symbol(symbol)
+        await _pace()
         step4c_ka90008 = await _post_rest_probe(
             http=http,
             base_url=rest_base,
@@ -529,21 +610,25 @@ async def run_probe(
             out=out,
             label=f"Step 4-C1: Symbol Program Trading Trend - {norm_sym} (ka90008)",
         )
-        step4c_ka90004 = await _post_rest_probe(
-            http=http,
-            base_url=rest_base,
-            path=PATH_STKINFO,
-            api_id=TR_PROGRAM_STATUS,
-            token=access_token,
-            payload=build_program_status_payload(
-                date=kst_date,
-                mrkt_tp="P00101",
-                stex_tp="1",
-            ),
-            secrets=secrets,
-            out=out,
-            label="Step 4-C2: Market Program Trading Status - KOSPI (ka90004)",
-        )
+        step4c_ka90004: dict[str, Any] | None = None
+        if not is_real_readonly:
+            await _pace()
+            step4c_ka90004 = await _post_rest_probe(
+                http=http,
+                base_url=rest_base,
+                path=PATH_STKINFO,
+                api_id=TR_PROGRAM_STATUS,
+                token=access_token,
+                payload=build_program_status_payload(
+                    date=kst_date,
+                    mrkt_tp="P00101",
+                    stex_tp="1",
+                ),
+                secrets=secrets,
+                out=out,
+                label="Step 4-C2: Market Program Trading Status - KOSPI (ka90004)",
+            )
+        await _pace()
         step4c_ka10010 = await _post_rest_probe(
             http=http,
             base_url=rest_base,
@@ -556,7 +641,7 @@ async def run_probe(
             label=f"Step 4-C3: Arb/Non-Arb Program Flow - {norm_sym} (ka10010)",
         )
 
-        # Step 5: WS LOGIN + CNSRLST + 005930 (0B/0D) 3 packets
+        # Step 5: WS LOGIN + CNSRLST + 005930 (0B/0D) 3 packets (never subscribes 00/04)
         step5 = await _probe_websocket(
             ws_url=ws_url,
             token=access_token,
@@ -570,6 +655,10 @@ async def run_probe(
         )
 
         return {
+            "data_source": resolved_source.value,
+            "read_only": True,
+            "rest_base_url": rest_base,
+            "ws_url": ws_url,
             "token_ok": True,
             "step1": step1,
             "step2_kt00001": step2,
@@ -589,7 +678,16 @@ async def run_probe(
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Smoke probe Kiwoom paper REST (kt00001/kt00018/ka10032) and WS (CNSRLST + 0B/0D)."
+        description=(
+            "Read-only Kiwoom smoke probe (paper: kt00001/kt00018/ka10032/ka20001/ka90008/ka10010/WS; "
+            "real_readonly: ka20001/ka10001/ka90008/ka10010/CNSRLST/0B/0D with zero orders or account TRs)."
+        )
+    )
+    parser.add_argument(
+        "--data-source",
+        choices=[s.value for s in MarketDataSource],
+        default=MarketDataSource.PAPER.value,
+        help="Target data source: paper (mockapi.kiwoom.com) | real_readonly (api.kiwoom.com read-only)",
     )
     parser.add_argument("--symbol", default="005930", help="Target KRX symbol (default: 005930)")
     parser.add_argument(
@@ -623,6 +721,7 @@ def main() -> int:
                 target_condition=args.condition,
                 target_packets=args.packets,
                 ws_timeout_seconds=args.ws_timeout,
+                data_source=args.data_source,
             )
         )
     except Exception as exc:

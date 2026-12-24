@@ -23,7 +23,9 @@ import uvicorn
 from tape_pilot.config import (
     AppSettings,
     BotMode,
+    ExecutionBackend,
     LLMProviderType,
+    MarketDataSource,
     ScreenerMode,
     StrategyConfig,
     load_strategy_config,
@@ -33,6 +35,7 @@ from tape_pilot.dashboard.state import DashboardStateStore
 from tape_pilot.execution.broker import BaseBroker
 from tape_pilot.execution.kiwoom_broker import KiwoomBroker
 from tape_pilot.execution.paper_broker import ReplayPaperBroker
+from tape_pilot.execution.virtual_broker import VirtualShadowBroker
 from tape_pilot.kiwoom.auth import KiwoomAuthManager
 from tape_pilot.kiwoom.rate_limiter import PriorityTokenBucketLimiter
 from tape_pilot.kiwoom.rest_client import KiwoomRESTClient
@@ -280,10 +283,14 @@ class TradingOrchestrator:
         housekeeping_interval_seconds: float = 1.0,
         http_client: httpx.AsyncClient | None = None,
         ws_connect_fn: Callable[..., Any] | None = None,
+        trade_http_client: httpx.AsyncClient | None = None,
+        trade_ws_connect_fn: Callable[..., Any] | None = None,
     ) -> None:
         self._settings = settings
         self._strategy = strategy
         self._explicit_llm_provider = llm_provider
+        self._market_data_source: MarketDataSource = settings.effective_market_data_source(strategy)
+        self._execution_backend: ExecutionBackend = strategy.execution.backend
         self._record_ticks = record_ticks or (
             settings.bot_mode in (BotMode.PAPER, BotMode.LIVE)
             and strategy.market_data.record_ticks_in_paper
@@ -297,6 +304,10 @@ class TradingOrchestrator:
         self._housekeeping_interval = max(0.05, housekeeping_interval_seconds)
         self._http_client = http_client
         self._ws_connect_fn = ws_connect_fn
+        self._trade_http_client = trade_http_client if trade_http_client is not None else http_client
+        self._trade_ws_connect_fn = (
+            trade_ws_connect_fn if trade_ws_connect_fn is not None else ws_connect_fn
+        )
 
         # Core runtime components (initialized in setup())
         self._db: Database | None = None
@@ -307,10 +318,18 @@ class TradingOrchestrator:
         self._trigger_engine = TriggerEngine(strategy)
         self._agent: LLMDecisionAgent | None = None
 
-        self._auth: KiwoomAuthManager | None = None
-        self._rate_limiter: PriorityTokenBucketLimiter | None = None
-        self._rest_client: KiwoomRESTClient | None = None
-        self._ws_client: KiwoomWSClient | None = None
+        # Dual-Client Kiwoom stacks (data = Read-Only feed/conditions/supply; trade = orders/00/04)
+        # In legacy single-key paper mode, trade_* aliases data_* to honor Kiwoom's 1-WS-per-account limit.
+        self._data_auth: KiwoomAuthManager | None = None
+        self._data_rate_limiter: PriorityTokenBucketLimiter | None = None
+        self._data_rest_client: KiwoomRESTClient | None = None
+        self._data_ws_client: KiwoomWSClient | None = None
+
+        self._trade_auth: KiwoomAuthManager | None = None
+        self._trade_rate_limiter: PriorityTokenBucketLimiter | None = None
+        self._trade_rest_client: KiwoomRESTClient | None = None
+        self._trade_ws_client: KiwoomWSClient | None = None
+
         self._broker: BaseBroker | None = None
         self._recorder: TickRecorder | None = None
 
@@ -327,6 +346,8 @@ class TradingOrchestrator:
             preset=strategy.preset.value,
             llm_provider=settings.llm_provider.value,
             llm_model=settings.llm_model,
+            market_data_source=self._dashboard_data_source,
+            execution_backend=self._dashboard_execution_backend,
             daily_max_loss_pct=strategy.risk.daily_max_loss_pct,
         )
         self._dashboard_app: Any = None
@@ -352,6 +373,20 @@ class TradingOrchestrator:
         self._is_started = False
         self._is_closed = False
 
+    @property
+    def _dashboard_data_source(self) -> str:
+        if self._settings.bot_mode == BotMode.REPLAY:
+            return "replay"
+        return self._market_data_source.value
+
+    @property
+    def _dashboard_execution_backend(self) -> str:
+        if self._settings.bot_mode == BotMode.REPLAY:
+            return ExecutionBackend.VIRTUAL.value
+        if self._settings.bot_mode == BotMode.LIVE:
+            return "kiwoom_live"
+        return self._execution_backend.value
+
     # --- Public Properties & Accessors ---
 
     @property
@@ -361,6 +396,14 @@ class TradingOrchestrator:
     @property
     def strategy(self) -> StrategyConfig:
         return self._strategy
+
+    @property
+    def market_data_source(self) -> MarketDataSource:
+        return self._market_data_source
+
+    @property
+    def execution_backend(self) -> ExecutionBackend:
+        return self._execution_backend
 
     @property
     def dashboard_state(self) -> DashboardStateStore:
@@ -380,15 +423,31 @@ class TradingOrchestrator:
 
     @property
     def rate_limiter(self) -> PriorityTokenBucketLimiter | None:
-        return self._rate_limiter
+        return self._data_rate_limiter or self._trade_rate_limiter
 
     @property
     def rest_client(self) -> KiwoomRESTClient | None:
-        return self._rest_client
+        return self._data_rest_client or self._trade_rest_client
 
     @property
     def ws_client(self) -> KiwoomWSClient | None:
-        return self._ws_client
+        return self._data_ws_client or self._trade_ws_client
+
+    @property
+    def data_rest_client(self) -> KiwoomRESTClient | None:
+        return self._data_rest_client
+
+    @property
+    def data_ws_client(self) -> KiwoomWSClient | None:
+        return self._data_ws_client
+
+    @property
+    def trade_rest_client(self) -> KiwoomRESTClient | None:
+        return self._trade_rest_client
+
+    @property
+    def trade_ws_client(self) -> KiwoomWSClient | None:
+        return self._trade_ws_client
 
     @property
     def llm_provider(self) -> BaseLLMProvider | None:
@@ -529,6 +588,51 @@ class TradingOrchestrator:
 
     # --- Lifecycle: Startup & Shutdown ---
 
+    def _build_kiwoom_stack(
+        self,
+        *,
+        rest_base_url: str,
+        ws_url: str,
+        app_key: str,
+        app_secret: str,
+        read_only: bool,
+        http_client: httpx.AsyncClient | None,
+        ws_connect_fn: Callable[..., Any] | None,
+    ) -> tuple[KiwoomAuthManager, PriorityTokenBucketLimiter, KiwoomRESTClient, KiwoomWSClient]:
+        auth = KiwoomAuthManager(
+            base_url=rest_base_url,
+            app_key=app_key,
+            app_secret=app_secret,
+            timeout_seconds=self._settings.kiwoom_http_timeout_seconds,
+            refresh_margin_seconds=self._settings.kiwoom_token_refresh_margin_seconds,
+            http_client=http_client,
+        )
+        limiter = PriorityTokenBucketLimiter(
+            rate_per_sec=self._settings.kiwoom_rest_rate_limit_per_sec,
+            capacity=self._settings.kiwoom_rest_burst_capacity,
+        )
+        min_interval = self._strategy.kiwoom.min_request_interval_for_url(rest_base_url)
+        rest = KiwoomRESTClient(
+            base_url=rest_base_url,
+            auth=auth,
+            rate_limiter=limiter,
+            read_only=read_only,
+            min_request_interval_sec=min_interval,
+            timeout_seconds=self._settings.kiwoom_http_timeout_seconds,
+            http_client=http_client,
+        )
+        ws = KiwoomWSClient(
+            ws_url=ws_url,
+            auth=auth,
+            read_only=read_only,
+            reconnect_base_seconds=self._settings.kiwoom_ws_reconnect_base_seconds,
+            reconnect_max_seconds=self._settings.kiwoom_ws_reconnect_max_seconds,
+            ping_interval_seconds=self._settings.kiwoom_ws_ping_interval_seconds,
+            max_active_conditions=self._strategy.screener.max_active_conditions,
+            connect_fn=ws_connect_fn,
+        )
+        return auth, limiter, rest, ws
+
     async def setup(self, *, connect_external: bool = True) -> None:
         """Initialize DB, Broker, Screener/Watchlist, LLM, Dashboard, and (optionally) external I/O."""
         if self._is_started:
@@ -536,7 +640,7 @@ class TradingOrchestrator:
 
         mode = self._settings.bot_mode
         if mode in (BotMode.PAPER, BotMode.LIVE):
-            self._settings.validate_runtime_credentials()
+            self._settings.validate_runtime_credentials(strategy=self._strategy)
 
         try:
             # 1. SQLite DB initialization (WAL + FK + schema)
@@ -565,11 +669,13 @@ class TradingOrchestrator:
                     "preset": self._strategy.preset.value,
                     "llm_provider": self._llm_provider.provider_name,
                     "llm_model": self._llm_provider.model,
+                    "market_data_source": self._dashboard_data_source,
+                    "execution_backend": self._dashboard_execution_backend,
                 },
                 emit=False,
             )
 
-            # 3. Broker + Kiwoom REST/WS setup
+            # 3. Broker + Kiwoom REST/WS setup (Single-Key Paper, Dual-Client ReadOnly+Paper, or Shadow Virtual)
             if mode == BotMode.REPLAY:
                 self._broker = ReplayPaperBroker(
                     strategy=self._strategy,
@@ -577,62 +683,142 @@ class TradingOrchestrator:
                 )
                 self._initial_equity_krw = self._strategy.execution.initial_paper_cash_krw
                 self._account_summary = await self._broker.get_account_summary()
+            elif self._execution_backend == ExecutionBackend.VIRTUAL:
+                # Real-time Shadow mode: Read-Only market data client + local 0B/0D virtual broker
+                data_rest_url, data_ws_url = self._settings.resolve_data_urls(
+                    self._market_data_source
+                )
+                data_key, data_secret = self._settings.resolve_data_credentials(
+                    self._market_data_source
+                )
+                (
+                    self._data_auth,
+                    self._data_rate_limiter,
+                    self._data_rest_client,
+                    self._data_ws_client,
+                ) = self._build_kiwoom_stack(
+                    rest_base_url=data_rest_url,
+                    ws_url=data_ws_url,
+                    app_key=data_key,
+                    app_secret=data_secret,
+                    read_only=True,
+                    http_client=self._http_client,
+                    ws_connect_fn=self._ws_connect_fn,
+                )
+                self._broker = VirtualShadowBroker(
+                    strategy=self._strategy,
+                    position_monitor=self._position_monitor,
+                )
+                self._initial_equity_krw = self._strategy.execution.initial_paper_cash_krw
+                self._account_summary = await self._broker.get_account_summary()
+                logger.info(
+                    "Shadow virtual mode initialized: data_source=%s (%s, read_only=True), execution=virtual",
+                    self._market_data_source.value,
+                    data_rest_url,
+                )
             else:
-                self._auth = KiwoomAuthManager(
-                    base_url=self._settings.effective_kiwoom_rest_url,
-                    app_key=self._settings.kiwoom_app_key.get_secret_value(),
-                    app_secret=self._settings.kiwoom_app_secret.get_secret_value(),
-                    timeout_seconds=self._settings.kiwoom_http_timeout_seconds,
-                    refresh_margin_seconds=self._settings.kiwoom_token_refresh_margin_seconds,
-                    http_client=self._http_client,
+                trade_rest_url = self._settings.effective_kiwoom_rest_url
+                trade_ws_url = self._settings.effective_kiwoom_ws_url
+                primary_key = self._settings.kiwoom_app_key.get_secret_value().strip()
+                primary_secret = self._settings.kiwoom_app_secret.get_secret_value().strip()
+
+                data_rest_url, data_ws_url = self._settings.resolve_data_urls(
+                    self._market_data_source
                 )
-                self._rate_limiter = PriorityTokenBucketLimiter(
-                    rate_per_sec=self._settings.kiwoom_rest_rate_limit_per_sec,
-                    capacity=self._settings.kiwoom_rest_burst_capacity,
+                data_key, data_secret = self._settings.resolve_data_credentials(
+                    self._market_data_source
                 )
-                self._rest_client = KiwoomRESTClient(
-                    base_url=self._settings.effective_kiwoom_rest_url,
-                    auth=self._auth,
-                    rate_limiter=self._rate_limiter,
-                    timeout_seconds=self._settings.kiwoom_http_timeout_seconds,
-                    http_client=self._http_client,
+                separate_clients = mode == BotMode.PAPER and (
+                    self._market_data_source == MarketDataSource.REAL_READONLY
+                    or (
+                        self._settings.has_dedicated_data_credentials
+                        and (data_key != primary_key or data_secret != primary_secret)
+                    )
                 )
-                self._ws_client = KiwoomWSClient(
-                    ws_url=self._settings.effective_kiwoom_ws_url,
-                    auth=self._auth,
-                    reconnect_base_seconds=self._settings.kiwoom_ws_reconnect_base_seconds,
-                    reconnect_max_seconds=self._settings.kiwoom_ws_reconnect_max_seconds,
-                    ping_interval_seconds=self._settings.kiwoom_ws_ping_interval_seconds,
-                    max_active_conditions=self._strategy.screener.max_active_conditions,
-                    connect_fn=self._ws_connect_fn,
-                )
+
+                if separate_clients:
+                    # Dual-Client: isolated Read-Only data stack + separate paper trade stack
+                    (
+                        self._data_auth,
+                        self._data_rate_limiter,
+                        self._data_rest_client,
+                        self._data_ws_client,
+                    ) = self._build_kiwoom_stack(
+                        rest_base_url=data_rest_url,
+                        ws_url=data_ws_url,
+                        app_key=data_key,
+                        app_secret=data_secret,
+                        read_only=True,
+                        http_client=self._http_client,
+                        ws_connect_fn=self._ws_connect_fn,
+                    )
+                    (
+                        self._trade_auth,
+                        self._trade_rate_limiter,
+                        self._trade_rest_client,
+                        self._trade_ws_client,
+                    ) = self._build_kiwoom_stack(
+                        rest_base_url=trade_rest_url,
+                        ws_url=trade_ws_url,
+                        app_key=primary_key,
+                        app_secret=primary_secret,
+                        read_only=False,
+                        http_client=self._trade_http_client,
+                        ws_connect_fn=self._trade_ws_connect_fn,
+                    )
+                    logger.info(
+                        "Dual-Client mode initialized: data=%s (%s, read_only=True) | trade=%s (%s)",
+                        self._market_data_source.value,
+                        data_rest_url,
+                        self._execution_backend.value,
+                        trade_rest_url,
+                    )
+                else:
+                    # Legacy single-key paper/live mode: share one Kiwoom WS/REST stack
+                    auth, limiter, rest, ws = self._build_kiwoom_stack(
+                        rest_base_url=trade_rest_url,
+                        ws_url=trade_ws_url,
+                        app_key=primary_key,
+                        app_secret=primary_secret,
+                        read_only=False,
+                        http_client=self._http_client,
+                        ws_connect_fn=self._ws_connect_fn,
+                    )
+                    self._data_auth = self._trade_auth = auth
+                    self._data_rate_limiter = self._trade_rate_limiter = limiter
+                    self._data_rest_client = self._trade_rest_client = rest
+                    self._data_ws_client = self._trade_ws_client = ws
+
+                assert self._trade_rest_client is not None
+                assert self._trade_ws_client is not None
                 self._broker = KiwoomBroker(
                     strategy=self._strategy,
-                    rest_client=self._rest_client,
+                    rest_client=self._trade_rest_client,
                     position_monitor=self._position_monitor,
-                    ws_client=self._ws_client,
+                    ws_client=self._trade_ws_client,
+                    allow_live_url=(mode == BotMode.LIVE),
                 )
 
             self._broker.on_fill(self._on_fill)
             self._broker.on_position_closed(self._on_position_closed)
 
-            # 4. Screener, WatchlistManager, and MarketDataEngine
+            # 4. Screener, WatchlistManager, and MarketDataEngine (always wired to data_* clients)
             self._subscriber = _OrchestratorSubscriber(
                 trigger_engine=self._trigger_engine,
                 now_fn=self._now_utc,
-                ws_client=self._ws_client,
+                ws_client=self._data_ws_client,
             )
             self._condition_screener = ConditionSearchScreener(
                 self._strategy.screener,
-                ws_client=self._ws_client,
+                ws_client=self._data_ws_client,
             )
-            if self._rest_client is not None and self._strategy.screener.mode in (
+            if self._data_rest_client is not None and self._strategy.screener.mode in (
                 ScreenerMode.RANKING,
                 ScreenerMode.HYBRID,
             ):
                 self._ranking_screener = RankingRestScreener(
                     self._strategy.screener,
-                    rest_client=self._rest_client,
+                    rest_client=self._data_rest_client,
                 )
             self._watchlist = WatchlistManager(
                 self._strategy.screener,
@@ -644,11 +830,12 @@ class TradingOrchestrator:
             )
             self._regime_tracker = MarketRegimeTracker(
                 self._strategy.market_regime,
-                rest_client=self._rest_client,
+                rest_client=self._data_rest_client,
             )
             self._supply_cache = ProgramSupplyCache(
                 self._strategy.program_supply,
-                rest_client=self._rest_client,
+                rest_client=self._data_rest_client,
+                market_data_source=self._market_data_source,
             )
             self._market_data = MarketDataEngine(
                 self._strategy.market_data,
@@ -657,18 +844,18 @@ class TradingOrchestrator:
                 supply_provider=self._supply_cache.get,
             )
 
-            # Wire WS callbacks & optional raw 0B/0D tick recorder before connecting
+            # Wire WS callbacks & optional raw 0B/0D tick recorder to data_ws_client before connecting
             if mode in (BotMode.PAPER, BotMode.LIVE):
-                assert self._ws_client is not None
-                self._ws_client.on_orderbook(self.handle_orderbook)
-                self._ws_client.on_trade(self.handle_trade)
+                assert self._data_ws_client is not None
+                self._data_ws_client.on_orderbook(self.handle_orderbook)
+                self._data_ws_client.on_trade(self.handle_trade)
                 if self._record_ticks:
                     self._recorder = TickRecorder(
                         replay_dir=Path("data/replays"),
                         compress_on_close=self._strategy.market_data.compress_recordings,
                         retention_days=self._strategy.market_data.recording_retention_days,
                     )
-                    self._ws_client.on_raw_market_frame(self._recorder.record_raw_frame)
+                    self._data_ws_client.on_raw_market_frame(self._recorder.record_raw_frame)
                     logger.info(
                         "TickRecorder enabled -> %s (compress=%s, retention=%dd)",
                         self._recorder.output_path,
@@ -696,11 +883,15 @@ class TradingOrchestrator:
                         pos.position_id = await self._repo.open_position(pos)
                     self._last_highest_persisted[sym] = pos.highest_price
 
-                # Login WS -> subscribe 00/04 -> register TAPE_EARLY_BREAK condition (or fallback)
-                assert self._ws_client is not None
-                await self._ws_client.start()
-                await self._ws_client.wait_connected(timeout=15.0)
-                await self._ws_client.enable_account_streams()
+                # Login data WS (for 0B/0D/CNSR) and trade WS (if distinct, for 00/04)
+                assert self._data_ws_client is not None
+                await self._data_ws_client.start()
+                await self._data_ws_client.wait_connected(timeout=15.0)
+                if self._trade_ws_client is not None:
+                    if self._trade_ws_client is not self._data_ws_client:
+                        await self._trade_ws_client.start()
+                        await self._trade_ws_client.wait_connected(timeout=15.0)
+                    await self._trade_ws_client.enable_account_streams()
                 await self._watchlist.refresh()
                 await self._poll_multifactor_context(now=self._now_utc(), force=True)
                 self._last_screener_refresh_mono = asyncio.get_running_loop().time()
@@ -753,6 +944,16 @@ class TradingOrchestrator:
         with suppress(asyncio.CancelledError, Exception):
             await asyncio.wait_for(awaitable, timeout=timeout)
 
+    @staticmethod
+    def _unique_resources(*items: Any) -> list[Any]:
+        seen: set[int] = set()
+        unique: list[Any] = []
+        for item in items:
+            if item is not None and id(item) not in seen:
+                seen.add(id(item))
+                unique.append(item)
+        return unique
+
     async def shutdown(self, *, export_csv: bool = True) -> RunReport:
         """Idempotently stop loops, WS/REST/broker/recorder, optionally export CSV, and close SQLite."""
         if self._housekeeping_task is not None:
@@ -765,16 +966,16 @@ class TradingOrchestrator:
 
         if self._condition_screener is not None:
             await self._close_bounded(self._condition_screener.stop())
-        if self._ws_client is not None:
-            await self._close_bounded(self._ws_client.stop())
+        for ws in self._unique_resources(self._data_ws_client, self._trade_ws_client):
+            await self._close_bounded(ws.stop())
         if self._broker is not None:
             await self._close_bounded(self._broker.close())
-        if self._rest_client is not None:
-            await self._close_bounded(self._rest_client.close())
-        if self._rate_limiter is not None:
-            await self._close_bounded(self._rate_limiter.close())
-        if self._auth is not None:
-            await self._close_bounded(self._auth.close())
+        for rest in self._unique_resources(self._data_rest_client, self._trade_rest_client):
+            await self._close_bounded(rest.close())
+        for limiter in self._unique_resources(self._data_rate_limiter, self._trade_rate_limiter):
+            await self._close_bounded(limiter.close())
+        for auth in self._unique_resources(self._data_auth, self._trade_auth):
+            await self._close_bounded(auth.close())
         if self._llm_provider is not None:
             await self._close_bounded(self._llm_provider.close())
         if self._recorder is not None:
@@ -1478,8 +1679,8 @@ class TradingOrchestrator:
         )
 
         active_conditions: list[str] = []
-        if self._ws_client is not None:
-            active_conditions = sorted(self._ws_client.active_condition_names)
+        if self._data_ws_client is not None:
+            active_conditions = sorted(self._data_ws_client.active_condition_names)
         elif self._settings.bot_mode == BotMode.REPLAY:
             active_conditions = [rule.name for rule in self._strategy.screener.conditions]
 
@@ -1574,9 +1775,20 @@ class TradingOrchestrator:
             if self._regime_tracker is not None
             else None
         )
+        if self._data_ws_client is None:
+            ws_connected = False
+        elif self._trade_ws_client is None or self._trade_ws_client is self._data_ws_client:
+            ws_connected = bool(self._data_ws_client.is_connected)
+        else:
+            ws_connected = bool(
+                self._data_ws_client.is_connected and self._trade_ws_client.is_connected
+            )
+
         self._dashboard_state.update_runtime(
             status_patch={
-                "ws_connected": bool(self._ws_client and self._ws_client.is_connected),
+                "market_data_source": self._dashboard_data_source,
+                "execution_backend": self._dashboard_execution_backend,
+                "ws_connected": ws_connected,
                 "active_conditions": active_conditions,
                 "using_fallback": self._watchlist.using_fallback,
                 "new_buys_paused": self._new_buys_paused,
@@ -1619,6 +1831,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=[m.value for m in BotMode],
         default=None,
         help="Execution mode: replay | paper | live (overrides BOT_MODE)",
+    )
+    parser.add_argument(
+        "--data-source",
+        choices=[s.value for s in MarketDataSource],
+        default=None,
+        help="Override kiwoom.market_data_source (paper | real_readonly)",
+    )
+    parser.add_argument(
+        "--execution-backend",
+        choices=[b.value for b in ExecutionBackend],
+        default=None,
+        help="Override execution.backend (kiwoom_paper | virtual)",
     )
     parser.add_argument(
         "--replay-file",
@@ -1687,6 +1911,10 @@ async def _run_cli_async(args: argparse.Namespace) -> int:
         overrides["strategy_config_path"] = args.strategy_config
     if args.db_path is not None:
         overrides["sqlite_db_path"] = args.db_path
+    if getattr(args, "data_source", None) is not None:
+        overrides["kiwoom_data_env"] = (
+            "real" if args.data_source == MarketDataSource.REAL_READONLY.value else "paper"
+        )
 
     settings = AppSettings(**overrides)
 
@@ -1705,6 +1933,22 @@ async def _run_cli_async(args: argparse.Namespace) -> int:
         log_file_path=settings.log_file_path,
     )
     strategy = load_strategy_config(settings.strategy_config_path)
+    if getattr(args, "data_source", None) is not None:
+        strategy = strategy.model_copy(
+            update={
+                "kiwoom": strategy.kiwoom.model_copy(
+                    update={"market_data_source": MarketDataSource(args.data_source)}
+                )
+            }
+        )
+    if getattr(args, "execution_backend", None) is not None:
+        strategy = strategy.model_copy(
+            update={
+                "execution": strategy.execution.model_copy(
+                    update={"backend": ExecutionBackend(args.execution_backend)}
+                )
+            }
+        )
 
     orchestrator = TradingOrchestrator(
         settings=settings,

@@ -8,6 +8,7 @@ from tape_pilot.kiwoom.exceptions import (
     KiwoomOrderError,
     KiwoomRateLimitError,
     KiwoomWebSocketError,
+    ReadOnlyClientError,
     UnsupportedExchangeError,
 )
 from tape_pilot.kiwoom.rate_limiter import PriorityTokenBucketLimiter, RequestPriority
@@ -55,6 +56,7 @@ __all__ = [
     "MAX_ACTIVE_CONDITIONS",
     "OrderResponse",
     "PriorityTokenBucketLimiter",
+    "ReadOnlyClientError",
     "RequestPriority",
     "TR_ACCOUNT_DEPOSIT",
     "TR_ACCOUNT_HOLDINGS",

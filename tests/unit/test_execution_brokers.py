@@ -230,6 +230,7 @@ async def test_kiwoom_broker_unfilled_limit_order_auto_cancels_via_kt10003() -> 
             base_url="https://mockapi.kiwoom.com",
             auth=KiwoomAuthManager(base_url="https://mockapi.kiwoom.com", app_key="k", app_secret="s", http_client=http),
             rate_limiter=limiter,
+            min_request_interval_sec=0.0,
             http_client=http,
         )
         broker = KiwoomBroker(
