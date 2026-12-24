@@ -1,0 +1,445 @@
+name: PR Test & Probe Suite
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Test mode to execute"
+        type: choice
+        required: true
+        default: replay-mock
+        options:
+          - replay-mock
+          - probe-llm
+          - replay-real-llm
+          - remote-kiwoom-probe
+          - remote-all
+      llm_model:
+        description: "LLM model ID (used by probe-llm / replay-real-llm / remote probes)"
+        type: string
+        required: false
+        default: gemini-helium
+      thinking_level:
+        description: "Gemini thinking_level"
+        type: choice
+        required: false
+        default: low
+        options:
+          - low
+          - medium
+          - high
+      replay_file:
+        description: "Replay JSONL file path relative to repo root"
+        type: string
+        required: false
+        default: data/replays/sample_all_scenarios.jsonl
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-test-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pr-ci-replay:
+    name: PR CI & Offline Mock Replay
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && inputs.test_mode == 'replay-mock')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run ruff lint check
+        run: ruff check src tests scripts
+
+      - name: Run pytest suite
+        run: pytest -v
+
+      - name: Run offline mock replay and write Step Summary
+        env:
+          BOT_MODE: replay
+          LLM_PROVIDER: mock
+          DASHBOARD_ENABLED: "false"
+          REPLAY_FILE: ${{ inputs.replay_file || 'data/replays/sample_all_scenarios.jsonl' }}
+        run: |
+          set -euo pipefail
+          mkdir -p exports
+          rm -f exports/journal_*.csv
+
+          python -m tape_pilot.main \
+            --mode replay \
+            --llm-provider mock \
+            --replay-file "${REPLAY_FILE}" \
+            --speed max \
+            --no-dashboard \
+            | tee replay_report.txt
+
+          {
+            echo "## Offline Mock Replay Report"
+            echo ""
+            echo "- **Replay file**: \`${REPLAY_FILE}\`"
+            echo "- **Mode**: \`replay\` (\`MockLLMClient\`, \`speed=max\`)"
+            echo ""
+            echo '```text'
+            cat replay_report.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload replay trade journal CSV artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: replay-journal-csv-${{ github.run_id }}
+          path: exports/journal_*.csv
+          retention-days: 7
+          if-no-files-found: warn
+
+  llm-probe:
+    name: Real LLM Probe / Real-LLM Replay
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+        (inputs.test_mode == 'probe-llm' || inputs.test_mode == 'replay-real-llm')) ||
+      (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        ((github.event.action == 'labeled' && github.event.label.name == 'run-llm-probe') ||
+         (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-llm-probe'))))
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify GEMINI_API_KEY secret
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GEMINI_API_KEY}" ]]; then
+            {
+              echo "## LLM Probe Failed"
+              echo ""
+              echo "> [!CAUTION]"
+              echo "> \`GEMINI_API_KEY\` secret is not configured in repository Actions secrets."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "::error::GEMINI_API_KEY secret is required for llm-probe."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Run LLM probe or real-LLM replay
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LLM_PROVIDER: gemini
+          LLM_MODEL: ${{ inputs.llm_model || 'gemini-helium' }}
+          THINKING_LEVEL: ${{ inputs.thinking_level || 'low' }}
+          TEST_MODE: ${{ inputs.test_mode || 'probe-llm' }}
+          REPLAY_FILE: ${{ inputs.replay_file || 'data/replays/sample_all_scenarios.jsonl' }}
+          LLM_TIMEOUT_SECONDS: "5.0"
+          BOT_MODE: replay
+          DASHBOARD_ENABLED: "false"
+        run: |
+          set -euo pipefail
+          LOG_FILE="llm_probe_output.txt"
+          : > "${LOG_FILE}"
+
+          echo "=== Step 1: scripts/probe_llm.py (cold vs warm 2-call probe) ===" | tee -a "${LOG_FILE}"
+          python scripts/probe_llm.py \
+            --model "${LLM_MODEL}" \
+            --thinking-level "${THINKING_LEVEL}" \
+            --timeout 5.0 \
+            --runs 2 \
+            | tee -a "${LOG_FILE}"
+
+          if [[ "${TEST_MODE}" == "replay-real-llm" ]]; then
+            mkdir -p exports
+            rm -f exports/journal_*.csv
+            echo "" | tee -a "${LOG_FILE}"
+            echo "=== Step 2: Offline replay with real Gemini LLM ===" | tee -a "${LOG_FILE}"
+            python -m tape_pilot.main \
+              --mode replay \
+              --llm-provider gemini \
+              --replay-file "${REPLAY_FILE}" \
+              --speed max \
+              --no-dashboard \
+              | tee -a "${LOG_FILE}"
+          fi
+
+      - name: Publish LLM probe summary
+        if: always()
+        env:
+          LLM_MODEL: ${{ inputs.llm_model || 'gemini-helium' }}
+          THINKING_LEVEL: ${{ inputs.thinking_level || 'low' }}
+          TEST_MODE: ${{ inputs.test_mode || 'probe-llm' }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Real LLM Probe Summary"
+            echo ""
+            echo "- **Mode**: \`${TEST_MODE}\`"
+            echo "- **Model**: \`${LLM_MODEL}\`"
+            echo "- **Thinking Level**: \`${THINKING_LEVEL}\`"
+            echo ""
+            echo '```text'
+            if [[ -f llm_probe_output.txt ]]; then
+              head -c 200000 llm_probe_output.txt
+            else
+              echo "(No output captured)"
+            fi
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload real-LLM replay CSV artifact
+        if: >-
+          success() &&
+          github.event_name == 'workflow_dispatch' &&
+          inputs.test_mode == 'replay-real-llm'
+        uses: actions/upload-artifact@v4
+        with:
+          name: replay-real-llm-csv-${{ github.run_id }}
+          path: exports/journal_*.csv
+          retention-days: 7
+          if-no-files-found: warn
+
+  remote-lightsail-probe:
+    name: Remote Lightsail Kiwoom & LLM Probe
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+        (inputs.test_mode == 'remote-kiwoom-probe' || inputs.test_mode == 'remote-all')) ||
+      (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        ((github.event.action == 'labeled' && github.event.label.name == 'run-kiwoom-probe') ||
+         (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-kiwoom-probe'))))
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify Lightsail SSH secrets
+        env:
+          LIGHTSAIL_HOST: ${{ secrets.LIGHTSAIL_HOST }}
+          LIGHTSAIL_USER: ${{ secrets.LIGHTSAIL_USER }}
+          LIGHTSAIL_SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${LIGHTSAIL_HOST}" || -z "${LIGHTSAIL_USER}" || -z "${LIGHTSAIL_SSH_KEY}" ]]; then
+            {
+              echo "## Remote Lightsail Probe Failed"
+              echo ""
+              echo "> [!CAUTION]"
+              echo "> \`LIGHTSAIL_HOST\`, \`LIGHTSAIL_USER\`, and \`LIGHTSAIL_SSH_KEY\` secrets are required."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "::error::Missing one or more Lightsail SSH secrets."
+            exit 1
+          fi
+
+      - name: Checkout PR code
+        uses: actions/checkout@v4
+
+      - name: Check production service status on Lightsail
+        id: check-service
+        env:
+          LIGHTSAIL_HOST: ${{ secrets.LIGHTSAIL_HOST }}
+          LIGHTSAIL_USER: ${{ secrets.LIGHTSAIL_USER }}
+          LIGHTSAIL_SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+          printf '%s\n' "${LIGHTSAIL_SSH_KEY}" > "${KEY_FILE}"
+          chmod 600 "${KEY_FILE}"
+
+          if ssh \
+            -i "${KEY_FILE}" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=15 \
+            "${LIGHTSAIL_USER}@${LIGHTSAIL_HOST}" \
+            'systemctl is-active --quiet tape-pilot.service'; then
+            echo "service_active=true" >> "${GITHUB_OUTPUT}"
+            echo "::warning::tape-pilot.service is currently active on Lightsail. Aborting remote probe safely to avoid Kiwoom single-session WebSocket conflict."
+            {
+              echo "## Remote Lightsail Probe Aborted Safely"
+              echo ""
+              echo "> [!WARNING]"
+              echo "> \`tape-pilot.service\`가 현재 Lightsail에서 실행 중입니다. 키움 계좌당 단일 WebSocket 세션 충돌을 방지하기 위해 원격 프로브를 실행하지 않고 안전하게 중단했습니다."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "service_active=false" >> "${GITHUB_OUTPUT}"
+            echo "tape-pilot.service is inactive. Safe to run isolated remote probe."
+          fi
+
+      - name: Upload PR snapshot via tar pipe and run isolated remote probes
+        if: steps.check-service.outputs.service_active == 'false'
+        env:
+          LIGHTSAIL_HOST: ${{ secrets.LIGHTSAIL_HOST }}
+          LIGHTSAIL_USER: ${{ secrets.LIGHTSAIL_USER }}
+          LIGHTSAIL_SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+          RUN_ID: ${{ github.run_id }}
+          TEST_MODE: ${{ inputs.test_mode || 'remote-kiwoom-probe' }}
+          THINKING_LEVEL: ${{ inputs.thinking_level || 'low' }}
+          LLM_MODEL: ${{ inputs.llm_model || '' }}
+          REPLAY_FILE: ${{ inputs.replay_file || 'data/replays/sample_all_scenarios.jsonl' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid RUN_ID format: ${RUN_ID}"
+            exit 1
+          fi
+
+          REMOTE_TMP="/tmp/tape-pilot-pr-test-${RUN_ID}"
+          umask 077
+          KEY_FILE="$(mktemp)"
+
+          cleanup_local_and_remote() {
+            if [[ -f "${KEY_FILE}" ]]; then
+              ssh \
+                -i "${KEY_FILE}" \
+                -o BatchMode=yes \
+                -o StrictHostKeyChecking=accept-new \
+                -o ConnectTimeout=10 \
+                "${LIGHTSAIL_USER}@${LIGHTSAIL_HOST}" \
+                "rm -rf '${REMOTE_TMP}'" >/dev/null 2>&1 || true
+            fi
+            rm -f "${KEY_FILE}"
+          }
+          trap cleanup_local_and_remote EXIT
+
+          printf '%s\n' "${LIGHTSAIL_SSH_KEY}" > "${KEY_FILE}"
+          chmod 600 "${KEY_FILE}"
+
+          SSH_OPTS=(
+            -i "${KEY_FILE}"
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=accept-new
+            -o ConnectTimeout=15
+          )
+
+          echo "[remote-probe] Streaming PR snapshot to ${REMOTE_TMP} (production /home/ubuntu/tape-pilot untouched)..."
+          tar \
+            --exclude='.git' \
+            --exclude='.venv' \
+            --exclude='__pycache__' \
+            --exclude='.env' \
+            --exclude='data/*.db*' \
+            --exclude='exports' \
+            --exclude='logs' \
+            -czf - . \
+            | ssh "${SSH_OPTS[@]}" "${LIGHTSAIL_USER}@${LIGHTSAIL_HOST}" \
+              "rm -rf '${REMOTE_TMP}' && mkdir -p '${REMOTE_TMP}' && tar -xzf - -C '${REMOTE_TMP}'"
+
+          echo "[remote-probe] Executing isolated probes on Lightsail..."
+          REMOTE_CMD="bash -s -- $(printf '%q ' "${REMOTE_TMP}" "${TEST_MODE}" "${THINKING_LEVEL}" "${LLM_MODEL}" "${REPLAY_FILE}")"
+          ssh "${SSH_OPTS[@]}" "${LIGHTSAIL_USER}@${LIGHTSAIL_HOST}" \
+            "${REMOTE_CMD}" \
+            <<'REMOTE_EOF' | tee remote_probe_output.txt
+          set -euo pipefail
+          REMOTE_TMP="$1"
+          TEST_MODE="$2"
+          THINKING_LEVEL="$3"
+          LLM_MODEL="$4"
+          REPLAY_FILE="$5"
+
+          PROD_DIR="/home/ubuntu/tape-pilot"
+          VENV_PY="${PROD_DIR}/.venv/bin/python"
+
+          trap 'rm -rf "${REMOTE_TMP}"' EXIT INT TERM
+
+          if [[ ! -x "${VENV_PY}" ]]; then
+            echo "[ERROR] Production virtualenv python not found at ${VENV_PY}" >&2
+            exit 1
+          fi
+          if [[ ! -f "${PROD_DIR}/.env" ]]; then
+            echo "[ERROR] Production .env not found at ${PROD_DIR}/.env" >&2
+            exit 1
+          fi
+
+          # Re-verify service is still inactive immediately before opening Kiwoom WS
+          if systemctl is-active --quiet tape-pilot.service; then
+            echo "[WARN] tape-pilot.service became active; aborting to avoid Kiwoom WS session conflict."
+            exit 0
+          fi
+
+          mkdir -p "${REMOTE_TMP}/data" "${REMOTE_TMP}/logs" "${REMOTE_TMP}/exports"
+          ln -sfn "${PROD_DIR}/.env" "${REMOTE_TMP}/.env"
+          cd "${REMOTE_TMP}"
+          export PYTHONPATH="${REMOTE_TMP}/src"
+
+          echo "=== [1/2] Remote LLM Probe (probe_llm.py --thinking-level ${THINKING_LEVEL}) ==="
+          LLM_ARGS=(scripts/probe_llm.py --thinking-level "${THINKING_LEVEL}" --timeout 5.0 --runs 2)
+          if [[ -n "${LLM_MODEL}" ]]; then
+            LLM_ARGS+=(--model "${LLM_MODEL}")
+          fi
+          "${VENV_PY}" "${LLM_ARGS[@]}"
+
+          echo ""
+          echo "=== [2/2] Remote Kiwoom Paper Probe (probe_kiwoom_paper.py, secrets masked) ==="
+          "${VENV_PY}" scripts/probe_kiwoom_paper.py \
+            --symbol 005930 \
+            --condition TAPE_EARLY_BREAK \
+            --packets 3 \
+            --ws-timeout 15
+
+          if [[ "${TEST_MODE}" == "remote-all" ]]; then
+            echo ""
+            echo "=== [3/3] Remote Offline Mock Replay Sanity Check ==="
+            "${VENV_PY}" -m tape_pilot.main \
+              --mode replay \
+              --llm-provider mock \
+              --replay-file "${REPLAY_FILE}" \
+              --db-path "${REMOTE_TMP}/data/pr_remote_replay.db" \
+              --speed max \
+              --no-dashboard
+          fi
+          REMOTE_EOF
+
+      - name: Publish remote Lightsail probe summary
+        if: always() && steps.check-service.outputs.service_active == 'false'
+        env:
+          TEST_MODE: ${{ inputs.test_mode || 'remote-kiwoom-probe' }}
+          THINKING_LEVEL: ${{ inputs.thinking_level || 'low' }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Remote Lightsail Probe Report (Masked)"
+            echo ""
+            echo "- **Mode**: \`${TEST_MODE}\`"
+            echo "- **Thinking Level**: \`${THINKING_LEVEL}\`"
+            echo "- **Isolated Temp Dir**: \`/tmp/tape-pilot-pr-test-${RUN_ID}\` (auto-cleaned via \`trap\`)"
+            echo ""
+            echo '```text'
+            if [[ -f remote_probe_output.txt ]]; then
+              head -c 200000 remote_probe_output.txt
+            else
+              echo "(No remote probe output captured)"
+            fi
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
