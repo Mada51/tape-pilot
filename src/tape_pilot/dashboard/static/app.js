@@ -200,6 +200,7 @@
   // --- Tab Switching ---
 
   function switchTab(tabName) {
+    closeTimelineDrawer();
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
       btn.classList.toggle("active", active);
@@ -882,6 +883,38 @@
       : '<tr><td colspan="8" class="empty-cell">차단 시그널 기록이 없습니다.</td></tr>';
   }
 
+  function openTimelineDrawer() {
+    if (el.timelineBackdrop) {
+      el.timelineBackdrop.hidden = false;
+      el.timelineBackdrop.classList.remove("hidden");
+      el.timelineBackdrop.classList.add("is-open");
+      el.timelineBackdrop.setAttribute("aria-hidden", "false");
+    }
+    if (el.timelineDrawer) {
+      el.timelineDrawer.hidden = false;
+      el.timelineDrawer.classList.remove("hidden");
+      el.timelineDrawer.classList.add("is-open");
+      el.timelineDrawer.setAttribute("aria-hidden", "false");
+    }
+    document.body.classList.add("drawer-open");
+  }
+
+  function closeTimelineDrawer() {
+    if (el.timelineBackdrop) {
+      el.timelineBackdrop.classList.remove("is-open");
+      el.timelineBackdrop.classList.add("hidden");
+      el.timelineBackdrop.hidden = true;
+      el.timelineBackdrop.setAttribute("aria-hidden", "true");
+    }
+    if (el.timelineDrawer) {
+      el.timelineDrawer.classList.remove("is-open");
+      el.timelineDrawer.classList.add("hidden");
+      el.timelineDrawer.hidden = true;
+      el.timelineDrawer.setAttribute("aria-hidden", "true");
+    }
+    document.body.classList.remove("drawer-open");
+  }
+
   async function openPositionTimeline(positionId) {
     if (!positionId) return;
     try {
@@ -889,16 +922,10 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       renderTimelineDrawer(data);
-      el.timelineBackdrop.classList.remove("hidden");
-      el.timelineDrawer.classList.remove("hidden");
+      openTimelineDrawer();
     } catch (err) {
       showToast(`타임라인 조회 실패: ${err.message}`, "error");
     }
-  }
-
-  function closeTimelineDrawer() {
-    el.timelineBackdrop.classList.add("hidden");
-    el.timelineDrawer.classList.add("hidden");
   }
 
   function renderTimelineDrawer(data) {
@@ -1080,8 +1107,12 @@
     btn.addEventListener("click", () => loadAnalytics(Number(btn.dataset.days) || 7));
   });
 
-  el.btnCloseTimeline.addEventListener("click", closeTimelineDrawer);
-  el.timelineBackdrop.addEventListener("click", closeTimelineDrawer);
+  if (el.btnCloseTimeline) {
+    el.btnCloseTimeline.addEventListener("click", closeTimelineDrawer);
+  }
+  if (el.timelineBackdrop) {
+    el.timelineBackdrop.addEventListener("click", closeTimelineDrawer);
+  }
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeTimelineDrawer();
   });
@@ -1119,6 +1150,7 @@
     };
   }
 
+  closeTimelineDrawer();
   fetchInitialState();
   connectSSE();
   // Avoid unused lint warnings while keeping lazy flags ready for tab hooks

@@ -705,3 +705,54 @@ async def test_dashboard_optional_http_basic_auth_on_and_off(tmp_path: Path) -> 
             "/api/analytics?days=7", headers=_basic_header("pilot", "s3cr3t-password")
         )
         assert r_ok_analytics.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 7. Timeline Drawer Default Hidden CSS, Close Handlers & Static No-Cache
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_timeline_drawer_hidden_by_default_close_handlers_and_no_cache_headers(
+    tmp_path: Path,
+) -> None:
+    app = create_dashboard_app(DashboardStateStore(), report_dir=tmp_path / "reports")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        r_html = await client.get("/")
+        r_css = await client.get("/static/style.css")
+        r_js = await client.get("/static/app.js")
+
+    for resp in (r_html, r_css, r_js):
+        assert resp.status_code == 200
+        assert resp.headers.get("cache-control") == "no-cache"
+
+    html = r_html.text
+    assert 'id="timeline-backdrop" class="drawer-backdrop hidden" hidden aria-hidden="true"' in html
+    assert 'id="timeline-drawer" class="timeline-drawer hidden" hidden role="dialog"' in html
+    assert "is-open" not in html
+
+    css = r_css.text
+    assert "[hidden]" in css
+    assert "display: none !important;" in css
+    assert ".drawer-backdrop.is-open" in css
+    assert ".timeline-drawer.is-open" in css
+    # Both backdrop and drawer must default to display: none when closed
+    backdrop_block = css.split(".drawer-backdrop {", 1)[1].split("}", 1)[0]
+    drawer_block = css.split(".timeline-drawer {", 1)[1].split("}", 1)[0]
+    assert "display: none;" in backdrop_block
+    assert "display: none;" in drawer_block
+    assert "display: flex;" not in drawer_block
+    assert ".timeline-drawer.is-open {\n  display: flex;" in css
+    assert ".drawer-backdrop.is-open {\n  display: block;" in css
+
+    js = r_js.text
+    assert "function openTimelineDrawer()" in js
+    assert "function closeTimelineDrawer()" in js
+    assert "is-open" in js
+    assert "el.btnCloseTimeline" in js
+    assert "el.timelineBackdrop" in js
+    assert '"Escape"' in js
+    assert "closeTimelineDrawer();" in js
+
