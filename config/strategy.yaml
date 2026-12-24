@@ -67,21 +67,29 @@ triggers:
   warmup_seconds: 5.0                    # 구독 후 최소 웜업 시간 (초)
   min_ticks_10s: 5                       # 최근 10초 최소 체결 건수
   max_spread_ticks: 2                    # 최대 허용 스프레드 (틱 수)
-  min_vwap_gap_pct: 0.0                  # VWAP 괴리율 하한 (%)
-  max_vwap_gap_pct: 5.0                  # VWAP 괴리율 상한 (%)
+  min_vwap_gap_pct: 0.15                 # 당일 VWAP 괴리율 하한 (%; 1틱 반등 노이즈 진입 방지)
+  max_vwap_gap_pct: 5.0                  # 당일 VWAP 괴리율 상한 (%)
+  fast_track_min_vwap_gap_pct: 0.15      # ENTRY_FAST_TRACK 최소 VWAP 괴리율 (%)
+  fast_track_min_buy_vol_ratio_10s: 0.65 # ENTRY_FAST_TRACK 최소 10초 매수체결 비중
+  fast_track_min_exec_strength_10s: 140.0 # ENTRY_FAST_TRACK 최소 10초 체결강도 (%)
   fake_bid_ask_ratio_threshold: 3.5      # 허매수 설거지 의심: 호가 잔량비 상한
   fake_buy_ratio_threshold: 0.55         # 허매수 설거지 의심: 10초 매수체결 비중 하한
   stale_elapsed_seconds: 180.0           # 편입 후 경과 시간 초과 기준 (초)
   stale_from_high_1m_pct: -1.0           # 편입 경과 시 1분 고가 대비 하락 차단 기준 (%)
   post_exit_cooldown_sec: 180.0          # 청산(익절/손절/LLM) 직후 종목별 재진입 금지 쿨다운 (초)
   max_reentries_per_symbol: 2            # 종목당 일일 최대 재진입 횟수 (초회 진입 + 최대 2회 재진입)
-  # 보유 종목 재평가 트리거
-  min_hold_sec_for_llm_exit: 20.0        # 진입 후 최소 보유 유예시간 (초; 0ms HARD_SL/TP/TRAILING은 즉시 작동)
-  position_review_interval_seconds: 20   # 보유 종목 정기 재평가 간격 (초)
+  # 보유 종목 재평가 트리거 (왕복 거래비용 ~0.21% 고려)
+  min_hold_sec_for_llm_exit: 45.0        # 진입 후 최소 보유 유예시간 (초; 0ms HARD_SL/TP/TRAILING은 즉시 작동)
+  position_review_interval_seconds: 90   # 보유 종목 정기 재평가 간격 (초)
+  time_stop_sec: 240.0                   # 보유 시간 초과 시 노이즈 구간이어도 정기 점검 허용 (초)
+  periodic_noise_min_pnl_pct: -0.30      # 정기 재평가 스킵 노이즈 구간 하한 (%)
+  periodic_noise_max_pnl_pct: 0.50       # 정기 재평가 스킵 노이즈 구간 상한 (%)
   urgent_debounce_seconds: 5.0           # 보유 종목 긴급 재평가 최소 디바운스 (초)
   urgent_sell_buy_ratio_threshold: 0.35  # 긴급: 10초 매수체결 비중 급락 기준
   urgent_sell_min_tps_10s: 2.0           # 긴급 매도폭탄(SELL_SURGE) 최소 10초 초당 체결건수
   urgent_sell_peak_drawdown_pct: 0.3     # 긴급 매도폭탄(SELL_SURGE) 고점 대비 최소 하락률 (손실 미진입 시)
+  urgent_vwap_break_pct: -0.30           # 긴급 VWAP 이탈 기준 (%; 당일 VWAP 대비 명확한 하향 이탈)
+  urgent_vwap_break_min_loss_pct: -0.25  # 긴급 VWAP 이탈 발동 시 최소 평가손실 기준 (%)
   urgent_bid_top3_drop_pct: 50.0         # 긴급: 매수 1~3호가 잔량 직전 대비 급감 기준 (%)
   # 성향 프리셋별 진입 발동 임계값 & 쿨다운
   presets:
@@ -112,19 +120,24 @@ triggers:
 
 risk:
   max_positions: 3                       # 최대 동시 보유 종목 수
+  max_daily_trades: 12                   # 일일 최대 신규 진입 횟수 (0이면 무제한)
   max_allocation_pct: 0.20               # 종목당 최대 투자 비중 (20%)
   daily_max_loss_pct: -5.0               # 일일 최대 손실 서킷브레이커 (-5.0%, 모의실험 기본값)
   min_order_amount_krw: 100000           # 최소 주문 금액 (10만원)
   entry_start_time: "09:02"              # 신규 진입 허용 시작 (KST)
   entry_end_time: "15:15"                # 신규 진입 허용 종료 (KST)
+  entry_blackout_windows:                # 점심 횡보장 등 신규 진입 차단 시간대 (빈 리스트 []로 비활성화)
+    - "11:30-14:00"
   force_close_time: "15:18"              # 장마감 전량 강제 청산 시각 (15:20 동시호가 직전)
   min_take_profit_pct: 0.6               # LLM 제안 익절률 클램핑 하한 (%)
   max_take_profit_pct: 4.0               # LLM 제안 익절률 클램핑 상한 (%)
   min_stop_loss_pct: 0.4                 # LLM 제안 손절률 클램핑 하한 (%)
   max_stop_loss_pct: 2.0                 # LLM 제안 손절률 클램핑 상한 (%)
   trailing_stop_enabled: true            # 고점 대비 트레일링 스탑 활성화
-  trailing_stop_pct: 0.5                 # 고점 대비 하락 시 청산 기준 (기본 0.5%)
-  trailing_stop_activation_pct: 0.6      # 진입가 대비 +0.6% 이상 수익 도달 후 트레일링 활성화
+  trailing_stop_activation_pct: 0.9      # 진입가 대비 +0.9% 이상 도달 후 트레일링 활성화 (비용 0.21% 초과 순익 보장)
+  trailing_stop_pct: 0.45                # 고점 대비 0.45% 하락 시 청산 (최소 +0.45% gross / +0.24% net 확보)
+  trailing_min_profit_pct: 0.30          # 트레일링 활성화 후 최소 이익 보전 바닥선 (+0.30% 이상)
+  llm_sell_weak_profit_guard_pct: 0.35   # 매도폭탄(SELL_SURGE) 외 +0.0%~+0.35% 약수익권 조기 LLM_SELL 차단
   unfilled_order_timeout_seconds: 10     # 지정가 미체결 자동 취소 대기 시간 (초)
 
 execution:

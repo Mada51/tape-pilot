@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, datetime, time
 from typing import Any, Protocol
 
@@ -17,6 +18,63 @@ from tape_pilot.models.symbol import normalize_symbol
 from tape_pilot.screener.base import ScreenerProvider, WatchlistCandidate
 
 logger = logging.getLogger(__name__)
+
+# Unambiguous ETF/ETN/SPAC/inverse/leverage keywords excluded anywhere in instrument name
+_EXCLUDED_SUBSTRING_KEYWORDS: tuple[str, ...] = (
+    "KODEX",
+    "TIGER",
+    "HANARO",
+    "KOSEF",
+    "KBSTAR",
+    "TIMEFOLIO",
+    "WOORI",
+    "KIWOOM",
+    "ARIRANG",
+    "ETF",
+    "ETN",
+    "스팩",
+    "SPAC",
+    "인버스",
+    "레버리지",
+    "REIT",
+)
+
+# Short English ETF brand prefixes matched on token boundary so common-stock names are unaffected
+_EXCLUDED_BRAND_PREFIXES: tuple[str, ...] = (
+    "ACE",
+    "RISE",
+    "SOL",
+    "PLUS",
+)
+
+EXCLUDED_NAME_KEYWORDS: tuple[str, ...] = (
+    *_EXCLUDED_SUBSTRING_KEYWORDS,
+    *_EXCLUDED_BRAND_PREFIXES,
+    "리츠",
+)
+
+_BRAND_TOKEN_PATTERN = re.compile(
+    r"(?:^|[\s(])(?:" + "|".join(_EXCLUDED_BRAND_PREFIXES) + r")(?:$|[\s\d가-힣(])"
+)
+
+
+def is_excluded_instrument(symbol: str, name: str = "") -> bool:
+    """Return True if a KRX ranking entry is non-common-stock (non-6-digit, ETF, ETN, SPAC, REIT)."""
+    norm = normalize_symbol(symbol)
+    if not (len(norm) == 6 and norm.isdigit()):
+        return True
+
+    clean_name = name.strip()
+    if not clean_name:
+        return False
+
+    upper_name = clean_name.upper()
+    if any(kw in upper_name for kw in _EXCLUDED_SUBSTRING_KEYWORDS):
+        return True
+    if _BRAND_TOKEN_PATTERN.search(upper_name):
+        return True
+    # Match REITs (e.g. SK리츠, 롯데리츠, ESR켄달스퀘어리츠) without filtering 메리츠금융지주
+    return clean_name.endswith("리츠") or " 리츠" in clean_name
 
 
 class RankingRESTClient(Protocol):
@@ -83,7 +141,10 @@ class RankingRestScreener(ScreenerProvider):
         for row in rows:
             raw_code = str(row.get("stk_cd") or row.get("code") or row.get("jmcode") or "")
             symbol = normalize_symbol(raw_code)
-            if not symbol or len(symbol) < 6 or symbol in seen:
+            raw_name = str(
+                row.get("stk_nm") or row.get("name") or row.get("hts_kor_isnm") or ""
+            )
+            if not symbol or symbol in seen or is_excluded_instrument(symbol, raw_name):
                 continue
 
             change_pct = parse_padded_float(

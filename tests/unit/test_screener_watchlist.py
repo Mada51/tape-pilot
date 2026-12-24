@@ -280,6 +280,65 @@ async def test_ranking_screener_filters_and_hybrid_mode_merges() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ranking_screener_excludes_etf_etn_spac_reit_and_non_numeric_codes() -> None:
+    """ka10032 screener excludes non-6-digit codes (0091L0) and ETF/ETN/SPAC/REIT brands while keeping common stocks."""
+    from tape_pilot.screener.ranking import is_excluded_instrument
+
+    # Direct helper checks across all required brands/keywords + non-numeric codes
+    excluded_samples = [
+        ("0091L0", "키움ETN종목"),
+        ("00593K", "삼성전자신주인수권"),
+        ("122630", "KODEX 레버리지"),
+        ("252670", "KODEX 200선물인버스2X"),
+        ("102110", "TIGER 200"),
+        ("360200", "ACE 미국S&P500"),
+        ("475720", "RISE 200"),
+        ("466920", "SOL 조선TOP3플러스"),
+        ("449450", "PLUS K방산"),
+        ("292150", "HANARO 200"),
+        ("069660", "KOSEF 200"),
+        ("148020", "KBSTAR 200"),
+        ("456600", "TIMEFOLIO Korea플러스배당"),
+        ("451540", "WOORI 200"),
+        ("453810", "KIWOOM 200"),
+        ("152100", "ARIRANG 200"),
+        ("530036", "삼성 레버리지 WTI원유 선물 ETN"),
+        ("450000", "미래에셋비전스팩4호"),
+        ("395400", "SK리츠"),
+    ]
+    for sym, nm in excluded_samples:
+        assert is_excluded_instrument(sym, nm) is True, f"Expected excluded: {sym} {nm}"
+
+    # Common stocks (including 메리츠금융지주 which contains '리츠' inside '메리츠') must NOT be excluded!
+    for sym, nm in [
+        ("005930", "삼성전자"),
+        ("005380", "현대차"),
+        ("138040", "메리츠금융지주"),
+        ("035420", "NAVER"),
+    ]:
+        assert is_excluded_instrument(sym, nm) is False, f"Unexpectedly excluded: {sym} {nm}"
+
+    class _FakeMixedREST:
+        async def get_trading_value_ranking(self, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            return {
+                "return_code": 0,
+                "trde_prica_upper": [
+                    {"stk_cd": "005930", "stk_nm": "삼성전자", "flu_rt": "+3.5", "trde_prica": "90000", "cntr_str": "140.0"},
+                    {"stk_cd": "122630", "stk_nm": "KODEX 레버리지", "flu_rt": "+5.0", "trde_prica": "80000", "cntr_str": "150.0"},
+                    {"stk_cd": "0091L0", "stk_nm": "일반명칭비숫자코드", "flu_rt": "+6.0", "trde_prica": "70000", "cntr_str": "150.0"},
+                    {"stk_cd": "102110", "stk_nm": "TIGER 반도체TOP10", "flu_rt": "+4.0", "trde_prica": "60000", "cntr_str": "135.0"},
+                    {"stk_cd": "450000", "stk_nm": "하나33호스팩", "flu_rt": "+7.0", "trde_prica": "30000", "cntr_str": "160.0"},
+                    {"stk_cd": "138040", "stk_nm": "메리츠금융지주", "flu_rt": "+4.2", "trde_prica": "40000", "cntr_str": "135.0"},
+                ],
+            }
+
+    screener = RankingRestScreener(ScreenerConfig(mode=ScreenerMode.RANKING), rest_client=_FakeMixedREST())
+    cands = await screener.refresh()
+    assert [c.symbol for c in cands] == ["005930", "138040"]
+
+
+@pytest.mark.asyncio
 async def test_fallback_marks_symbol_as_fallback_even_after_prior_inactive_condition() -> None:
     cfg = ScreenerConfig(
         mode=ScreenerMode.CONDITION,

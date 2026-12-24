@@ -71,20 +71,32 @@ def _tick_record(
     signed_vol: str,
     change_pct: float = 4.2,
     cum_volume: int = 100_000,
+    cum_value_krw: int | None = None,
+    session_open: int = 0,
+    session_high: int = 0,
+    session_low: int = 0,
 ) -> dict[str, Any]:
     # Kiwoom 0B FID 14 is cumulative trading value in million KRW (백만원)
-    cum_value_million_krw = max(1, (cum_volume * price) // 1_000_000)
+    total_value_krw = cum_value_krw if cum_value_krw is not None else (cum_volume * price)
+    cum_value_million_krw = max(1, total_value_krw // 1_000_000)
+    values: dict[str, str] = {
+        "10": f"+{price}",
+        "15": signed_vol,
+        "12": f"+{change_pct:.2f}" if change_pct >= 0 else f"{change_pct:.2f}",
+        "13": str(cum_volume),
+        "14": str(cum_value_million_krw),
+    }
+    if session_open > 0:
+        values["16"] = f"+{session_open}"
+    if session_high > 0:
+        values["17"] = f"+{session_high}"
+    if session_low > 0:
+        values["18"] = f"+{session_low}"
     return {
         "ts": ts.isoformat(),
         "type": "0B",
         "item": f"A{symbol}",
-        "values": {
-            "10": f"+{price}",
-            "15": signed_vol,
-            "12": f"+{change_pct:.2f}" if change_pct >= 0 else f"{change_pct:.2f}",
-            "13": str(cum_volume),
-            "14": str(cum_value_million_krw),
-        },
+        "values": values,
     }
 
 
@@ -94,7 +106,7 @@ def build_scenario_a_breakout_profit(
     base_kst: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Scenario A (진짜 돌파 익절):
-    TAPE_EARLY_BREAK 편입 -> 5s 웜업 -> 매도벽 시장가 소화 돌파 -> BUY -> +0.6% 돌파(트레일링 활성화) -> TRAILING_STOP 익절.
+    TAPE_EARLY_BREAK 편입 -> 5s 웜업 -> 매도벽 시장가 소화 돌파 -> BUY -> +0.9% 돌파(트레일링 활성화) -> TRAILING_STOP 익절.
     """
     t0 = base_kst or datetime(2026, 12, 23, 9, 5, 0, tzinfo=_KST)
     records: list[dict[str, Any]] = []
@@ -113,7 +125,7 @@ def build_scenario_a_breakout_profit(
         )
     )
 
-    # 2. 5-second warmup ticks (t0+0.5s .. t0+4.5s) anchoring intraday VWAP near 70,010
+    # 2. 5-second warmup ticks (t0+0.5s .. t0+4.5s) anchoring intraday VWAP near 70,000
     warmup_specs = [
         (0.5, 70_000, "+2500"),
         (1.0, 70_000, "-1000"),
@@ -126,8 +138,16 @@ def build_scenario_a_breakout_profit(
         (4.5, 70_100, "+700"),
     ]
     cum_v = 100_000
+    cum_val = cum_v * 70_000
+    s_open = 69_500
+    s_high = 70_100
+    s_low = 69_200
     for sec, px, sv in warmup_specs:
-        cum_v += abs(int(sv))
+        vol = abs(int(sv))
+        cum_v += vol
+        cum_val += vol * px
+        s_high = max(s_high, px)
+        s_low = min(s_low, px)
         records.append(
             _tick_record(
                 ts=t0 + timedelta(seconds=sec),
@@ -136,11 +156,15 @@ def build_scenario_a_breakout_profit(
                 signed_vol=sv,
                 change_pct=4.1,
                 cum_volume=cum_v,
+                cum_value_krw=cum_val,
+                session_open=s_open,
+                session_high=s_high,
+                session_low=s_low,
             )
         )
 
     # 3. Breakout burst after 5s warmup (t0+5.2s .. t0+7.4s):
-    #    ask wall swept by market buys -> last=70,500 (+0.55% above VWAP), tps>=2.0, buy_ratio>=0.78
+    #    ask wall swept by market buys -> last=70,500 (+0.69% above VWAP), tps>=2.0, buy_ratio>=0.78
     records.append(
         _ob_record(
             ts=t0 + timedelta(seconds=5.1),
@@ -155,7 +179,10 @@ def build_scenario_a_breakout_profit(
     for idx, sec in enumerate(burst_offsets):
         px = 70_400 if idx < 8 else 70_500
         sv = "+350" if idx % 5 != 4 else "-80"
-        cum_v += abs(int(sv))
+        vol = abs(int(sv))
+        cum_v += vol
+        cum_val += vol * px
+        s_high = max(s_high, px)
         records.append(
             _tick_record(
                 ts=t0 + timedelta(seconds=sec),
@@ -164,10 +191,14 @@ def build_scenario_a_breakout_profit(
                 signed_vol=sv,
                 change_pct=4.8,
                 cum_volume=cum_v,
+                cum_value_krw=cum_val,
+                session_open=s_open,
+                session_high=s_high,
+                session_low=s_low,
             )
         )
 
-    # 4. Post-entry rally: crosses +0.6% (71,100 -> arms trailing stop) and peaks at 71,500 (+1.42%)
+    # 4. Post-entry rally: crosses +0.9% (71,200 -> arms trailing stop) and peaks at 71,500 (+1.42%)
     rally_steps = [
         (10.0, 70_700, 70_800, "+400"),
         (13.0, 71_000, 71_100, "+600"),
@@ -175,7 +206,10 @@ def build_scenario_a_breakout_profit(
         (19.0, 71_400, 71_500, "+800"),
     ]
     for sec, b1, a1, sv in rally_steps:
-        cum_v += abs(int(sv))
+        vol = abs(int(sv))
+        cum_v += vol
+        cum_val += vol * a1
+        s_high = max(s_high, a1)
         records.append(
             _ob_record(
                 ts=t0 + timedelta(seconds=sec - 0.1),
@@ -194,10 +228,14 @@ def build_scenario_a_breakout_profit(
                 signed_vol=sv,
                 change_pct=6.2,
                 cum_volume=cum_v,
+                cum_value_krw=cum_val,
+                session_open=s_open,
+                session_high=s_high,
+                session_low=s_low,
             )
         )
 
-    # 5. Pullback from peak 71,500 by -0.56% to 71,100 (>= 0.5% trailing_stop_pct)
+    # 5. Pullback from peak 71,500 by -0.56% to 71,100 (>= 0.45% trailing_stop_pct & >= +0.85% gross profit)
     #    -> PositionMonitor fires 0ms TRAILING_STOP MARKET sell filling at bid1=71,100!
     records.append(
         _ob_record(
@@ -209,6 +247,8 @@ def build_scenario_a_breakout_profit(
             ask_qtys=(5_000, 4_500, 4_000, 3_500, 3_500),
         )
     )
+    cum_v += 300
+    cum_val += 300 * 71_100
     records.append(
         _tick_record(
             ts=t0 + timedelta(seconds=22.0),
@@ -216,7 +256,11 @@ def build_scenario_a_breakout_profit(
             price=71_100,
             signed_vol="-300",
             change_pct=5.6,
-            cum_volume=cum_v + 300,
+            cum_volume=cum_v,
+            cum_value_krw=cum_val,
+            session_open=s_open,
+            session_high=s_high,
+            session_low=s_low,
         )
     )
 
@@ -248,8 +292,15 @@ def build_scenario_b_fake_wash(
         )
     )
 
-    # Anchor VWAP slightly below 180,200 so vwap_gap > 0% passes gate #3 and explicitly hits gate #4 fake_bid_wall_wash
+    # Anchor intraday VWAP at ~179,500 so vwap_gap (~+0.37% >= 0.15%) passes gate #3
+    # and explicitly hits gate #4 fake_bid_wall_wash
     cum_v = 80_000
+    cum_val = cum_v * 179_500
+    s_open = 179_000
+    s_high = 180_500
+    s_low = 178_800
+    cum_v += 3_000
+    cum_val += 3_000 * 180_000
     records.append(
         _tick_record(
             ts=t0 + timedelta(seconds=0.3),
@@ -257,17 +308,22 @@ def build_scenario_b_fake_wash(
             price=180_000,
             signed_vol="+3000",
             change_pct=5.1,
-            cum_volume=cum_v + 3000,
+            cum_volume=cum_v,
+            cum_value_krw=cum_val,
+            session_open=s_open,
+            session_high=s_high,
+            session_low=s_low,
         )
     )
-    cum_v += 3000
 
     # Heavy seller-initiated distribution onto fake bid wall over 12 seconds (buy_ratio ~ 0.14 < 0.55)
     for i in range(24):
         sec = 0.8 + i * 0.45
         sv = "+150" if i % 4 == 0 else "-400"
         px = 180_200 if i < 20 else 180_300
-        cum_v += abs(int(sv))
+        vol = abs(int(sv))
+        cum_v += vol
+        cum_val += vol * px
         records.append(
             _tick_record(
                 ts=t0 + timedelta(seconds=sec),
@@ -276,6 +332,10 @@ def build_scenario_b_fake_wash(
                 signed_vol=sv,
                 change_pct=5.2,
                 cum_volume=cum_v,
+                cum_value_krw=cum_val,
+                session_open=s_open,
+                session_high=s_high,
+                session_low=s_low,
             )
         )
 
@@ -305,13 +365,20 @@ def build_scenario_c_false_breakout_sl(
         )
     )
 
-    # 1. 5s warmup ticks anchoring VWAP near 200,050
+    # 1. 5s warmup ticks anchoring intraday VWAP near 200,000
     cum_v = 50_000
+    cum_val = cum_v * 200_000
+    s_open = 199_000
+    s_high = 200_500
+    s_low = 198_500
     for idx in range(10):
         sec = 0.4 + idx * 0.45
         sv = "+1800" if idx % 3 != 2 else "-600"
         px = 200_000 if idx < 8 else 200_500
-        cum_v += abs(int(sv))
+        vol = abs(int(sv))
+        cum_v += vol
+        cum_val += vol * px
+        s_high = max(s_high, px)
         records.append(
             _tick_record(
                 ts=t0 + timedelta(seconds=sec),
@@ -320,10 +387,14 @@ def build_scenario_c_false_breakout_sl(
                 signed_vol=sv,
                 change_pct=3.8,
                 cum_volume=cum_v,
+                cum_value_krw=cum_val,
+                session_open=s_open,
+                session_high=s_high,
+                session_low=s_low,
             )
         )
 
-    # 2. Breakout burst after 5s warmup (t0+5.2s .. t0+7.2s) -> BUY fills at ask1=201,500 (+0.6% over VWAP)
+    # 2. Breakout burst after 5s warmup (t0+5.2s .. t0+7.2s) -> BUY fills at ask1=201,500 (+0.7% over VWAP)
     records.append(
         _ob_record(
             ts=t0 + timedelta(seconds=5.1),
@@ -338,7 +409,10 @@ def build_scenario_c_false_breakout_sl(
         sec = 5.2 + idx * 0.18
         px = 201_500 if idx >= 6 else 201_000
         sv = "+300" if idx % 5 != 4 else "-60"
-        cum_v += abs(int(sv))
+        vol = abs(int(sv))
+        cum_v += vol
+        cum_val += vol * px
+        s_high = max(s_high, px)
         records.append(
             _tick_record(
                 ts=t0 + timedelta(seconds=sec),
@@ -347,6 +421,10 @@ def build_scenario_c_false_breakout_sl(
                 signed_vol=sv,
                 change_pct=4.5,
                 cum_volume=cum_v,
+                cum_value_krw=cum_val,
+                session_open=s_open,
+                session_high=s_high,
+                session_low=s_low,
             )
         )
 
@@ -362,6 +440,8 @@ def build_scenario_c_false_breakout_sl(
             ask_qtys=(6_000, 5_000, 4_000, 4_000, 4_000),
         )
     )
+    cum_v += 1_200
+    cum_val += 1_200 * 199_500
     records.append(
         _tick_record(
             ts=t0 + timedelta(seconds=8.5),
@@ -369,7 +449,11 @@ def build_scenario_c_false_breakout_sl(
             price=199_500,
             signed_vol="-1200",
             change_pct=3.5,
-            cum_volume=cum_v + 1200,
+            cum_volume=cum_v,
+            cum_value_krw=cum_val,
+            session_open=s_open,
+            session_high=s_high,
+            session_low=s_low,
         )
     )
 

@@ -156,6 +156,8 @@ def test_compressed_json_format_and_preset_prompt_injection() -> None:
     p_con = build_system_prompt(PersonalityPreset.CONSERVATIVE, strategy.presets[PersonalityPreset.CONSERVATIVE])
     assert "TAPE_EARLY_BREAK" in p_agg
     assert "허매수 함정" in p_agg
+    assert "0.21%" in p_agg
+    assert "+0.35%" in p_agg
     assert "AGGRESSIVE" in p_agg and "0.60" in p_agg
     assert "CONSERVATIVE" in p_con and "0.80" in p_con
     assert p_agg != p_con

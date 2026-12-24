@@ -61,11 +61,16 @@ class SymbolMarketBuffer:
         self._last_price: int = 0
         self._last_timestamp: datetime | None = None
         self._first_seen_at: datetime | None = None
+        self._session_open: int = 0
         self._day_high: int = 0
         self._day_low: int = 0
         self._latest_change_pct: float | None = None
 
-        # Intraday cumulative VWAP accumulators (exact sum(price * vol) / sum(vol))
+        # Exchange-reported cumulative volume (0B FID 13) & trading value in KRW (0B FID 14 * 1e6)
+        self._latest_cum_volume: int = 0
+        self._latest_cum_trading_value: int = 0
+
+        # Fallback local VWAP accumulators (exact sum(price * vol) / sum(vol) since subscription)
         self._vwap_pv: int = 0
         self._vwap_vol: int = 0
 
@@ -86,6 +91,15 @@ class SymbolMarketBuffer:
         return self._first_seen_at
 
     @property
+    def session_open(self) -> int:
+        return self._session_open
+
+    @property
+    def session_high(self) -> int:
+        """Alias for intraday session high (`day_high`), initialized from 0B FID 17."""
+        return self._day_high
+
+    @property
     def day_high(self) -> int:
         return self._day_high
 
@@ -99,6 +113,13 @@ class SymbolMarketBuffer:
 
     @property
     def vwap(self) -> float:
+        """Return real intraday cumulative VWAP from 0B FID 14/13, falling back to local VWAP."""
+        if self._latest_cum_volume > 0 and self._latest_cum_trading_value > 0:
+            exchange_vwap = self._latest_cum_trading_value / self._latest_cum_volume
+            if self._last_price <= 0 or (
+                0.5 * self._last_price <= exchange_vwap <= 2.0 * self._last_price
+            ):
+                return exchange_vwap
         if self._vwap_vol <= 0:
             return 0.0
         return self._vwap_pv / self._vwap_vol
@@ -111,7 +132,7 @@ class SymbolMarketBuffer:
         return ((self._last_price - current_vwap) / current_vwap) * 100.0
 
     def add_trade(self, tick: TradeTick) -> None:
-        """Append a trade tick, update intraday VWAP & day high/low, and prune expired 5m entries."""
+        """Append a trade tick, update intraday VWAP & session OHLC, and prune expired 5m entries."""
         if len(self._ticks_5m) >= self._max_ticks:
             self._ticks_5m.popleft()
         self._ticks_5m.append(tick)
@@ -120,12 +141,29 @@ class SymbolMarketBuffer:
             self._first_seen_at = tick.timestamp
         self._last_price = tick.price
         self._last_timestamp = tick.timestamp
-        if tick.price > self._day_high:
-            self._day_high = tick.price
-        if self._day_low == 0 or tick.price < self._day_low:
-            self._day_low = tick.price
+
+        if tick.session_open > 0:
+            self._session_open = tick.session_open
+
+        high_candidate = max(tick.price, tick.session_high, tick.session_open)
+        if high_candidate > self._day_high:
+            self._day_high = high_candidate
+
+        low_candidates = [tick.price]
+        if tick.session_low > 0:
+            low_candidates.append(tick.session_low)
+        if tick.session_open > 0:
+            low_candidates.append(tick.session_open)
+        low_candidate = min(low_candidates)
+        if self._day_low == 0 or low_candidate < self._day_low:
+            self._day_low = low_candidate
+
         if tick.change_pct is not None:
             self._latest_change_pct = tick.change_pct
+
+        if tick.cum_volume > 0 and tick.cum_trading_value > 0:
+            self._latest_cum_volume = tick.cum_volume
+            self._latest_cum_trading_value = tick.cum_trading_value
 
         self._vwap_pv += tick.price * tick.volume
         self._vwap_vol += tick.volume

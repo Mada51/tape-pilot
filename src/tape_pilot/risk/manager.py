@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta, timezone
 
 from pydantic import BaseModel
 
 from tape_pilot.config import StrategyConfig
-from tape_pilot.models.decision import ActionType, LLMDecision, OrderType
+from tape_pilot.models.decision import ActionType, LLMDecision, OrderType, TriggerType
 from tape_pilot.models.krx_tick import round_to_tick
 from tape_pilot.models.market import ExchangeType, FeatureSnapshot
 from tape_pilot.models.order import (
@@ -37,10 +37,10 @@ class RiskManager:
 
     Enforces:
     1. Active preset confidence floor (aggressive 0.60 / neutral 0.70 / conservative 0.80)
-    2. Max concurrent positions (default 3) & per-symbol allocation clamping (default 20%)
+    2. Max concurrent positions (default 3), max daily trades (default 12), & allocation clamping (20%)
     3. Daily cumulative loss circuit breaker (default -5.0%; blocks BUY, allows SELL)
-    4. KRX entry trading window (09:02 ~ 15:15) and EOD force-close check (15:18)
-    5. Per-symbol duplicate position / pending buy lock
+    4. KRX entry trading window (09:02 ~ 15:15), blackout windows (11:30-14:00), and EOD close (15:18)
+    5. Per-symbol duplicate position / pending buy/sell lock & weak-profit cost-barrier exit guard
     6. 2023 KRX tick-size rounding & >= 1 share / min order amount guard
     """
 
@@ -100,6 +100,9 @@ class RiskManager:
         pending_buy_symbols: set[str] | None = None,
         pending_sell_symbols: set[str] | None = None,
         daily_unrealized_pnl_krw: float = 0.0,
+        daily_trade_count: int = 0,
+        trigger_type: TriggerType | None = None,
+        now: datetime | None = None,
         now_kst: time | None = None,
         decision_id: int | None = None,
     ) -> RiskCheckResult:
@@ -125,6 +128,8 @@ class RiskManager:
                 open_positions=open_positions,
                 pending_buy_symbols=pending_buy_symbols or set(),
                 pending_sell_symbols=pending_sell_symbols or set(),
+                trigger_type=trigger_type,
+                now=now,
                 decision_id=decision_id,
             )
 
@@ -136,6 +141,7 @@ class RiskManager:
             total_equity_krw=total_equity_krw,
             daily_realized_pnl_krw=daily_realized_pnl_krw,
             daily_unrealized_pnl_krw=daily_unrealized_pnl_krw,
+            daily_trade_count=daily_trade_count,
             open_positions=open_positions,
             pending_buy_symbols=pending_buy_symbols or set(),
             now_kst=now_kst,
@@ -151,6 +157,8 @@ class RiskManager:
         open_positions: dict[str, Position],
         pending_buy_symbols: set[str],
         pending_sell_symbols: set[str],
+        trigger_type: TriggerType | None,
+        now: datetime | None,
         decision_id: int | None,
     ) -> RiskCheckResult:
         # Circuit breaker and entry window NEVER block closing an existing position!
@@ -176,6 +184,30 @@ class RiskManager:
         )
         if expected_price <= 0:
             return RiskCheckResult(approved=False, reject_reason="invalid_reference_price")
+
+        # Cost-aware weak-profit exit guard: block premature LLM_SELL in [0.0%, +0.35%] unless SELL_SURGE or time-stop
+        guard_pct = self._strategy.risk.llm_sell_weak_profit_guard_pct
+        if (
+            guard_pct > 0.0
+            and trigger_type is not None
+            and trigger_type != TriggerType.POSITION_SELL_SURGE
+        ):
+            ref_ts = now or snapshot.timestamp or datetime.now(UTC)
+            ref_utc = ref_ts if ref_ts.tzinfo is not None else ref_ts.replace(tzinfo=UTC)
+            opened_utc = (
+                pos.opened_at
+                if pos.opened_at.tzinfo is not None
+                else pos.opened_at.replace(tzinfo=UTC)
+            )
+            held_sec = max(0.0, (ref_utc - opened_utc).total_seconds())
+            pnl_pct = pos.unrealized_pnl_pct(float(expected_price))
+            if 0.0 <= pnl_pct <= guard_pct and held_sec < self._strategy.triggers.time_stop_sec:
+                reason = (
+                    f"weak_profit_below_cost_guard(pnl={pnl_pct:+.2f}%<=+{guard_pct:.2f}%, "
+                    f"trg={trigger_type.value})"
+                )
+                logger.info("[%s] Risk rejected SELL: %s", symbol, reason)
+                return RiskCheckResult(approved=False, reject_reason=reason)
 
         if decision.order_type == OrderType.LIMIT:
             raw_limit = decision.limit_price if decision.limit_price > 0 else expected_price
@@ -208,6 +240,7 @@ class RiskManager:
         total_equity_krw: int,
         daily_realized_pnl_krw: float,
         daily_unrealized_pnl_krw: float,
+        daily_trade_count: int,
         open_positions: dict[str, Position],
         pending_buy_symbols: set[str],
         now_kst: time | None,
@@ -235,13 +268,25 @@ class RiskManager:
             logger.warning("[%s] Risk rejected: %s", symbol, reason)
             return RiskCheckResult(approved=False, reject_reason=reason)
 
-        # Gate 3: KRX entry window (09:02 ~ 15:15)
+        # Gate 2b: Max daily entries cap
+        if risk.max_daily_trades > 0 and daily_trade_count >= risk.max_daily_trades:
+            reason = f"max_daily_trades_reached({daily_trade_count}>={risk.max_daily_trades})"
+            logger.info("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
+
+        # Gate 3: KRX entry window (09:02 ~ 15:15) and blackout windows (e.g. 11:30-14:00)
         current_kst = now_kst or datetime.now(_KST).time()
         if not (risk.entry_start <= current_kst <= risk.entry_end):
             reason = (
                 f"outside_entry_hours({current_kst.strftime('%H:%M')} not in "
                 f"{risk.entry_start_time}~{risk.entry_end_time})"
             )
+            logger.info("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
+
+        blackout = risk.active_blackout_window(current_kst)
+        if blackout is not None:
+            reason = f"entry_blackout_window({blackout}, now={current_kst.strftime('%H:%M')})"
             logger.info("[%s] Risk rejected: %s", symbol, reason)
             return RiskCheckResult(approved=False, reject_reason=reason)
 

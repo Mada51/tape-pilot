@@ -368,6 +368,9 @@ def parse_ws_trade_tick(
         cum_trading_value=parse_million_krw(values.get("14")),
         exec_strength=parse_padded_float(values.get("228")),
         change_pct=parse_padded_float(values.get("12")),
+        session_open=parse_signed_price(values.get("16")),
+        session_high=parse_signed_price(values.get("17")),
+        session_low=parse_signed_price(values.get("18")),
         timestamp=now or datetime.now(UTC),
     )
 

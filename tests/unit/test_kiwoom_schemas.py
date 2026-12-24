@@ -159,22 +159,37 @@ def test_parse_padded_helpers() -> None:
 def test_ws_0b_and_0d_parse_signed_prices_and_volumes() -> None:
     buy_tick = parse_ws_trade_tick(
         "A005930",
-        {"10": "-71200", "15": "+00120", "13": "00050000", "14": "814394"},
+        {
+            "10": "+183300",
+            "15": "+00120",
+            "13": "4449642",
+            "14": "814394",
+            "16": "+184100",
+            "17": "+184400",
+            "18": "+181600",
+            "228": "101.76",
+        },
     )
     assert buy_tick is not None
     assert buy_tick.symbol == "005930"
-    assert buy_tick.price == 71_200
+    assert buy_tick.price == 183_300
     assert buy_tick.side == TradeDirection.BUY
     assert buy_tick.volume == 120
-    assert buy_tick.cum_volume == 50_000
+    assert buy_tick.cum_volume == 4_449_642
     # FID 14 is in million-KRW units (814,394 million KRW = 814,394,000,000 KRW)
     assert buy_tick.cum_trading_value == 814_394_000_000
+    assert buy_tick.session_open == 184_100
+    assert buy_tick.session_high == 184_400
+    assert buy_tick.session_low == 181_600
 
     sell_tick = parse_ws_trade_tick("A005930", {"10": "+71100", "15": "-00045"})
     assert sell_tick is not None
     assert sell_tick.price == 71_100
     assert sell_tick.side == TradeDirection.SELL
     assert sell_tick.volume == 45
+    assert sell_tick.session_open == 0
+    assert sell_tick.session_high == 0
+    assert sell_tick.session_low == 0
 
     ob = parse_ws_orderbook(
         "A005930",

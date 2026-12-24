@@ -37,6 +37,9 @@ class TradeTick(BaseModel):
     cum_trading_value: int = Field(default=0, ge=0)
     exec_strength: float | None = None
     change_pct: float | None = None
+    session_open: int = Field(default=0, ge=0)
+    session_high: int = Field(default=0, ge=0)
+    session_low: int = Field(default=0, ge=0)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @field_validator("symbol", mode="before")
@@ -178,6 +181,7 @@ class PriceContextFeatures(BaseModel):
     low_1m: int = 0
     high_5m: int = 0
     low_5m: int = 0
+    session_open: int = 0
     day_high: int = 0
     day_low: int = 0
     from_high_1m_pct: float = 0.0
