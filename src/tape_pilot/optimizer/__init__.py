@@ -15,6 +15,7 @@ from tape_pilot.optimizer.evaluator import (
     TrainValSplit,
     discover_replay_files,
     evaluate_candidates,
+    is_regular_hours_recording,
     run_regression_gate,
     split_train_val,
 )
@@ -75,6 +76,7 @@ __all__ = [
     "create_tuning_pr",
     "discover_replay_files",
     "evaluate_candidates",
+    "is_regular_hours_recording",
     "parse_github_owner_repo",
     "render_eod_markdown_report",
     "resolve_optimizer_model",

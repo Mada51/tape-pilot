@@ -785,3 +785,333 @@ def test_pr_creator_gh_and_rest_fallback_never_pushes_main_or_merges(tmp_path: P
     assert res_skip.created is False
     assert res_skip.status == "skipped_no_change"
     assert no_change_cmds == []
+
+
+# ---------------------------------------------------------------------------
+# 6. PR #10 Performance, Equivalence, Regular-Hours Filtering & Progress Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_no_dashboard_and_fast_eval_never_call_get_daily_summary_during_ticks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify neither `--no-dashboard` nor `fast_eval=True` calls `get_daily_summary` during tick handling."""
+    from tape_pilot.config import BotMode, LLMProviderType
+    from tape_pilot.llm_agent.client import MockLLMClient
+    from tape_pilot.main import TradingOrchestrator
+    from tape_pilot.storage.repository import TradeRepository
+
+    generated = generate_default_replay_files(tmp_path / "scenarios")
+    sample_file = generated["all"]
+    strategy = load_strategy_config(REPO_ROOT / "config" / "strategy.yaml")
+
+    for label, fast_eval, db_path in (
+        ("no_dashboard_std", False, tmp_path / "no_dash.db"),
+        ("fast_eval_mem", True, Path(":memory:")),
+    ):
+        call_phases: list[str] = []
+        blocked_db_writes: list[str] = []
+        phase_state = {"in_shutdown": False}
+        orig_get_daily_summary = TradeRepository.get_daily_summary
+        orig_insert_blocked = TradeRepository.insert_blocked_signal
+        orig_shutdown = TradingOrchestrator.shutdown
+
+        async def _spy_summary(
+            self: TradeRepository,
+            *args: Any,
+            _orig: Any = orig_get_daily_summary,
+            _phases: list[str] = call_phases,
+            _state: dict[str, bool] = phase_state,
+            **kwargs: Any,
+        ) -> Any:
+            _phases.append("shutdown" if _state["in_shutdown"] else "during_ticks")
+            return await _orig(self, *args, **kwargs)
+
+        async def _spy_blocked(
+            self: TradeRepository,
+            *args: Any,
+            _orig: Any = orig_insert_blocked,
+            _writes: list[str] = blocked_db_writes,
+            **kwargs: Any,
+        ) -> Any:
+            _writes.append(str(kwargs.get("block_key", "blocked")))
+            return await _orig(self, *args, **kwargs)
+
+        async def _spy_shutdown(
+            self: TradingOrchestrator,
+            *args: Any,
+            _orig: Any = orig_shutdown,
+            _state: dict[str, bool] = phase_state,
+            **kwargs: Any,
+        ) -> Any:
+            _state["in_shutdown"] = True
+            try:
+                return await _orig(self, *args, **kwargs)
+            finally:
+                _state["in_shutdown"] = False
+
+        monkeypatch.setattr(TradeRepository, "get_daily_summary", _spy_summary)
+        monkeypatch.setattr(TradeRepository, "insert_blocked_signal", _spy_blocked)
+        monkeypatch.setattr(TradingOrchestrator, "shutdown", _spy_shutdown)
+
+        settings = AppSettings(
+            _env_file=None,
+            bot_mode=BotMode.REPLAY,
+            llm_provider=LLMProviderType.MOCK,
+            sqlite_db_path=db_path,
+            replay_file_path=sample_file,
+            replay_speed=0.0,
+            dashboard_enabled=False,
+        )
+        export_dir = tmp_path / f"exports_{label}"
+        orch = TradingOrchestrator(
+            settings=settings,
+            strategy=strategy,
+            llm_provider=MockLLMClient(timeout_seconds=strategy.llm.timeout_seconds),
+            enable_dashboard=False,
+            fast_eval=fast_eval,
+            replay_file_path=sample_file,
+            replay_speed=0.0,
+            export_dir=export_dir,
+        )
+        report = await orch.run()
+
+        assert report.events_processed > 0
+        # Zero per-tick SQLite summary queries! Only a single final aggregation during shutdown.
+        assert "during_ticks" not in call_phases, f"{label} called get_daily_summary during tick loop!"
+        assert call_phases == ["shutdown"]
+        if fast_eval:
+            assert blocked_db_writes == []
+            assert report.csv_export_path is None
+            assert not export_dir.exists() or not list(export_dir.glob("*.csv"))
+        else:
+            assert len(blocked_db_writes) > 0
+
+
+@pytest.mark.asyncio
+async def test_fast_eval_memory_replay_matches_standard_replay_100_percent(tmp_path: Path) -> None:
+    """`fast_eval=True` (:memory: + streaming) MUST match standard file-DB replay 100% on trades, PnL & blocks."""
+    from tape_pilot.config import BotMode, LLMProviderType
+    from tape_pilot.llm_agent.client import MockLLMClient
+    from tape_pilot.main import TradingOrchestrator
+
+    generated = generate_default_replay_files(tmp_path / "scenarios")
+    sample_file = generated["all"]
+    strategy = load_strategy_config(REPO_ROOT / "config" / "strategy.yaml")
+
+    async def _run(fast_eval: bool, db_path: Path, export_dir: Path) -> tuple[Any, dict[str, int]]:
+        settings = AppSettings(
+            _env_file=None,
+            bot_mode=BotMode.REPLAY,
+            llm_provider=LLMProviderType.MOCK,
+            sqlite_db_path=db_path,
+            replay_file_path=sample_file,
+            replay_speed=0.0,
+            dashboard_enabled=False,
+        )
+        orch = TradingOrchestrator(
+            settings=settings,
+            strategy=strategy,
+            llm_provider=MockLLMClient(timeout_seconds=strategy.llm.timeout_seconds),
+            enable_dashboard=False,
+            fast_eval=fast_eval,
+            replay_file_path=sample_file,
+            replay_speed=0.0,
+            export_dir=export_dir,
+        )
+        rep = await orch.run()
+        return rep, dict(orch._block_counts)
+
+    std_report, std_blocks = await _run(False, tmp_path / "std.db", tmp_path / "std_exports")
+    fast_report, fast_blocks = await _run(True, Path(":memory:"), tmp_path / "fast_exports")
+
+    assert fast_report.events_processed == std_report.events_processed
+    assert fast_report.summary.trade_count == std_report.summary.trade_count
+    assert fast_report.summary.win_count == std_report.summary.win_count
+    assert fast_report.summary.loss_count == std_report.summary.loss_count
+    assert fast_report.summary.total_realized_pnl_krw == pytest.approx(
+        std_report.summary.total_realized_pnl_krw, abs=1e-6
+    )
+    assert len(fast_report.closed_positions) == len(std_report.closed_positions)
+
+    def _normalize_positions(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+        return [
+            (
+                r["symbol"],
+                r["entry_price"],
+                r["exit_price"],
+                r["qty"],
+                r["exit_reason"],
+                round(float(r["realized_pnl_krw"]), 4),
+            )
+            for r in rows
+        ]
+
+    assert _normalize_positions(fast_report.closed_positions) == _normalize_positions(
+        std_report.closed_positions
+    )
+    assert fast_blocks == std_blocks
+    assert std_report.csv_export_path is not None and std_report.csv_export_path.exists()
+    assert fast_report.csv_export_path is None
+
+
+def test_discover_excludes_after_hours_and_respects_max_files(tmp_path: Path) -> None:
+    """Regular-hours filter excludes after-hours recordings (e.g. 16:01 KST) while keeping 08:45->09:05 sessions."""
+    from tape_pilot.optimizer.evaluator import is_regular_hours_recording
+    from tape_pilot.replay.feed import ReplayFeed
+
+    replay_dir = tmp_path / "replays"
+    replay_dir.mkdir()
+
+    def _write_events(path: Path, timestamps_kst: list[str], *, gz: bool = False) -> None:
+        payload = "\n".join(
+            json.dumps(
+                {
+                    "ts": ts,
+                    "type": "0B",
+                    "item": "005930",
+                    "values": {"10": "+70000", "15": "+10", "13": "100", "14": "7", "228": "110.0"},
+                }
+            )
+            for ts in timestamps_kst
+        ) + "\n"
+        if gz:
+            with gzip.open(path, "wt", encoding="utf-8") as fp:
+                fp.write(payload)
+        else:
+            path.write_text(payload, encoding="utf-8")
+
+    # 1. Normal regular-hours session (09:05 KST) -> KEEP
+    f_reg1 = replay_dir / "tape_20261221_090500.jsonl"
+    _write_events(f_reg1, ["2026-12-21T09:05:00+09:00", "2026-12-21T09:06:00+09:00"])
+
+    # 2. Daemon started at 08:45 KST, streams into 09:05 KST regular hours -> KEEP
+    f_reg2 = replay_dir / "tape_20261222_084500.jsonl"
+    _write_events(f_reg2, ["2026-12-22T08:50:00+09:00", "2026-12-22T09:05:00+09:00"])
+
+    # 3. Compressed regular-hours recording (.jsonl.gz) -> KEEP
+    f_reg3 = replay_dir / "tape_20261223_091000.jsonl.gz"
+    _write_events(f_reg3, ["2026-12-23T09:10:00+09:00", "2026-12-23T10:00:00+09:00"], gz=True)
+
+    # 4. After-hours filename (16:01:48 KST, exact Lightsail real_readonly case) -> EXCLUDE
+    f_after1 = replay_dir / "tape_20261224_160148.jsonl"
+    _write_events(f_after1, ["2026-12-24T16:01:48+09:00", "2026-12-24T16:05:00+09:00"])
+
+    # 5. Filename looks in-hours (15:00), but ALL contained events are 16:05+ KST -> EXCLUDE
+    f_after2 = replay_dir / "tape_20261224_150000.jsonl"
+    _write_events(f_after2, ["2026-12-24T16:05:00+09:00", "2026-12-24T16:10:00+09:00"])
+
+    assert is_regular_hours_recording(f_reg1) is True
+    assert is_regular_hours_recording(f_reg2) is True
+    assert is_regular_hours_recording(f_reg3) is True
+    assert is_regular_hours_recording(f_after1) is False
+    assert is_regular_hours_recording(f_after2) is False
+
+    excluded: list[str] = []
+    regular = discover_replay_files(replay_dir, regular_hours_only=True, excluded_out=excluded)
+    assert [p.name for p in regular] == [
+        "tape_20261221_090500.jsonl",
+        "tape_20261222_084500.jsonl",
+        "tape_20261223_091000.jsonl.gz",
+    ]
+    assert set(excluded) == {"tape_20261224_160148.jsonl", "tape_20261224_150000.jsonl"}
+
+    # Opt-out (`regular_hours_only=False`) includes all 5 files
+    all_files = discover_replay_files(replay_dir, regular_hours_only=False)
+    assert len(all_files) == 5
+
+    # `--max-files 2` picks ONLY the 2 most recent regular-hours files
+    capped = discover_replay_files(replay_dir, regular_hours_only=True, max_files=2)
+    assert [p.name for p in capped] == [
+        "tape_20261222_084500.jsonl",
+        "tape_20261223_091000.jsonl.gz",
+    ]
+
+    # Verify event-level KST filtering drops 08:50 & 16:05 ticks while keeping 09:00 & 15:30 ticks
+    mixed_file = tmp_path / "mixed.jsonl"
+    _write_events(
+        mixed_file,
+        [
+            "2026-12-24T08:50:00+09:00",
+            "2026-12-24T09:00:00+09:00",
+            "2026-12-24T15:30:00+09:00",
+            "2026-12-24T16:01:48+09:00",
+        ],
+    )
+    filtered_feed = ReplayFeed.from_jsonl(mixed_file, regular_hours_only=True)
+    unfiltered_feed = ReplayFeed.from_jsonl(mixed_file, regular_hours_only=False)
+    assert len(filtered_feed.items) == 2
+    assert len(unfiltered_feed.items) == 4
+
+
+@pytest.mark.asyncio
+async def test_eod_cli_max_files_and_flushed_step_progress_output(tmp_path: Path) -> None:
+    """Verify `--max-files`, `--include-after-hours` CLI flags and live `[1/4]`..`[4/4]` progress output."""
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "run_eod_optimizer_pr10", REPO_ROOT / "scripts" / "run_eod_optimizer.py"
+    )
+    assert spec and spec.loader
+    cli_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = cli_mod
+    spec.loader.exec_module(cli_mod)
+
+    args = cli_mod.build_arg_parser().parse_args(["--max-files", "2", "--include-after-hours"])
+    assert args.max_files == 2
+    assert args.include_after_hours is True
+
+    default_args = cli_mod.build_arg_parser().parse_args([])
+    assert default_args.max_files == 0
+    assert default_args.include_after_hours is False
+
+    db_path = tmp_path / "eod_progress.db"
+    _seed_sample_sqlite_db(db_path)
+
+    replay_dir = tmp_path / "replays"
+    generated = generate_default_replay_files(replay_dir)
+    sample_text = generated["all"].read_text(encoding="utf-8")
+    # 3 regular-hours recordings + 1 after-hours recording
+    (replay_dir / "tape_20261221_090500.jsonl").write_text(sample_text, encoding="utf-8")
+    (replay_dir / "tape_20261222_090500.jsonl").write_text(sample_text, encoding="utf-8")
+    (replay_dir / "tape_20261223_090500.jsonl").write_text(sample_text, encoding="utf-8")
+    (replay_dir / "tape_20261224_160148.jsonl").write_text(
+        json.dumps({"ts": "2026-12-24T16:01:48+09:00", "type": "0B", "item": "005930", "values": {"10": "+70000"}})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    progress_buf = io.StringIO()
+    out_buf = io.StringIO()
+    res = await cli_mod.run_eod_pipeline(
+        db_path=db_path,
+        strategy_config_path=REPO_ROOT / "config" / "strategy.yaml",
+        replay_dir=replay_dir,
+        report_dir=tmp_path / "reports",
+        regression_file=generated["all"],
+        provider="mock",
+        regular_hours_only=True,
+        max_files=2,
+        dry_run=True,
+        settings=AppSettings(_env_file=None),
+        out=out_buf,
+        progress_out=progress_buf,
+    )
+
+    # After-hours file excluded + `--max-files 2` kept only the 2 latest regular files
+    assert res.evaluation.split.total_source_files == 2
+    assert res.evaluation.split.excluded_after_hours_files == ["tape_20261224_160148.jsonl"]
+    assert [Path(p).name for p in res.evaluation.split.train_files] == ["tape_20261222_090500.jsonl"]
+    assert [Path(p).name for p in res.evaluation.split.val_files] == ["tape_20261223_090500.jsonl"]
+
+    progress_text = progress_buf.getvalue()
+    assert "[1/4] SQLite 진단 분석 완료" in progress_text
+    assert "[2/4] LLM 개선안 제안 중" in progress_text
+    assert "[2/4] LLM 개선안 제안 완료" in progress_text
+    assert "tape_20261224_160148.jsonl" in progress_text
+    assert "[3/4]   Baseline 완료" in progress_text
+    assert "[3/4]   Candidate 1/" in progress_text
+    assert "[4/4] 최종 판정:" in progress_text
+
