@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time
 from typing import Any
 
 from tape_pilot.config import StrategyConfig
@@ -67,6 +67,8 @@ class LLMDecisionAgent:
         has_pending_sell: bool = False,
         available_cash_krw: int = 0,
         now: datetime | None = None,
+        now_kst: time | None = None,
+        daily_trade_count: int | None = None,
     ) -> AgentEvaluation:
         """Run Stage-1 trigger; if fired, acquire Semaphore and invoke Stage-2 LLM."""
         trig_eval = self._trigger_engine.evaluate(
@@ -75,6 +77,8 @@ class LLMDecisionAgent:
             has_pending_buy=has_pending_buy,
             has_pending_sell=has_pending_sell,
             now=now,
+            now_kst=now_kst,
+            daily_trade_count=daily_trade_count,
         )
         if not trig_eval.triggered or trig_eval.event is None:
             return AgentEvaluation(trigger=trig_eval)

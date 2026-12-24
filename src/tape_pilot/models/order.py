@@ -169,7 +169,8 @@ class Position(BaseModel):
     take_profit_pct: float = Field(gt=0.0)
     stop_loss_pct: float = Field(gt=0.0)
     trailing_stop_pct: float | None = Field(default=None, gt=0.0)
-    trailing_activation_pct: float = Field(default=0.6, ge=0.0)
+    trailing_activation_pct: float = Field(default=0.9, ge=0.0)
+    trailing_min_profit_pct: float = Field(default=0.30, ge=0.0)
     trailing_activated: bool = False
     high_water_mark: float = Field(gt=0.0)
     state: PositionState = PositionState.OPEN

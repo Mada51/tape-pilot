@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 
 import pytest
 
@@ -21,6 +21,7 @@ from tape_pilot.models import (
     TradeDirection,
     TradeFlowFeatures,
     TradeTick,
+    TriggerType,
 )
 from tape_pilot.risk import PositionMonitor, RiskManager
 
@@ -207,7 +208,7 @@ def test_risk_manager_entry_hours_duplicate_lock_max_positions_and_sub_share_rej
 
 
 def test_position_monitor_trailing_stop_before_and_after_activation() -> None:
-    strategy = StrategyConfig()  # activation=+0.6%, trailing_stop=0.5%, TP=1.5%, SL=0.8%
+    strategy = StrategyConfig()  # activation=+0.9%, trailing_stop=0.45%, floor=+0.30%, TP=1.5%, SL=0.8%
     monitor = PositionMonitor(strategy)
     pos = monitor.open_position(
         symbol="005930",
@@ -218,26 +219,58 @@ def test_position_monitor_trailing_stop_before_and_after_activation() -> None:
     )
     t0 = datetime(2026, 12, 23, 0, 10, 0, tzinfo=UTC)
 
-    # 1. Price rises +0.5% (10,050 < +0.6% activation) then pulls back 0.6% from peak to 9,990 (-0.1% PnL)
-    # Trailing stop MUST NOT fire before activation threshold (+0.6%) is ever reached!
-    assert monitor.on_tick(TradeTick(symbol="005930", price=10_050, volume=10, direction=TradeDirection.BUY, timestamp=t0)) is None
+    # 1. Price rises +0.8% (10,080 < +0.9% activation) then pulls back to 9,990 (-0.1% PnL)
+    # Trailing stop MUST NOT fire before activation threshold (+0.9%) is ever reached!
+    assert monitor.on_tick(TradeTick(symbol="005930", price=10_080, volume=10, direction=TradeDirection.BUY, timestamp=t0)) is None
     assert pos.trailing_activated is False
     assert monitor.on_tick(TradeTick(symbol="005930", price=9_990, volume=10, direction=TradeDirection.SELL, timestamp=t0)) is None
     assert pos.state == PositionState.OPEN
 
-    # 2. Price climbs to 10,100 (+1.0% >= +0.6% activation -> trailing stop armed!)
+    # 2. Price climbs to 10,100 (+1.0% >= +0.9% activation -> trailing stop armed!)
     assert monitor.on_tick(TradeTick(symbol="005930", price=10_100, volume=10, direction=TradeDirection.BUY, timestamp=t0)) is None
     assert pos.trailing_activated is True
     assert pos.highest_price == pytest.approx(10_100.0)
 
-    # 3. Price drops 0.3% from peak (10,070) -> still holds (< 0.5%)
-    assert monitor.on_tick(TradeTick(symbol="005930", price=10_070, volume=10, direction=TradeDirection.SELL, timestamp=t0)) is None
+    # 3. Price drops 0.396% from peak (10,060 > 10,100 * 0.9955 = 10,054.55) -> still holds
+    assert monitor.on_tick(TradeTick(symbol="005930", price=10_060, volume=10, direction=TradeDirection.SELL, timestamp=t0)) is None
 
-    # 4. Price drops 0.59% from peak (10,040 <= 10,100 * 0.995) -> TRAILING_STOP fires as MARKET!
-    intent = monitor.on_tick(TradeTick(symbol="005930", price=10_040, volume=10, direction=TradeDirection.SELL, timestamp=t0))
+    # 4. Price drops 0.495% from peak (10,050 <= 10,054.55, +0.50% gross > 0.21% cost) -> TRAILING_STOP MARKET!
+    intent = monitor.on_tick(TradeTick(symbol="005930", price=10_050, volume=10, direction=TradeDirection.SELL, timestamp=t0))
     assert intent is not None
     assert intent.order_type == OrderType.MARKET
     assert intent.close_reason == CloseReason.TRAILING_STOP
+    assert pos.state == PositionState.CLOSING
+
+
+def test_position_monitor_trailing_min_profit_floor_protects_net_profit() -> None:
+    """Even with a tighter custom activation/trail combo (0.6% / 0.5%), floor=0.30% locks exit >= +0.30% gross."""
+    strategy = StrategyConfig()
+    strategy.risk.trailing_stop_activation_pct = 0.6
+    strategy.risk.trailing_stop_pct = 0.5
+    strategy.risk.trailing_min_profit_pct = 0.30
+    monitor = PositionMonitor(strategy)
+    pos = monitor.open_position(
+        symbol="005930",
+        quantity=10,
+        entry_avg_price=10_000.0,
+        take_profit_pct=2.0,
+        stop_loss_pct=1.0,
+    )
+    t0 = datetime(2026, 12, 23, 0, 10, 0, tzinfo=UTC)
+
+    # Arms at 10,060 (+0.60%). Pure pullback stop would be 10,060 * 0.995 = 10,009.7 (+0.10% gross -> net loss!).
+    # Profit floor raises effective stop to 10,000 * 1.0030 = 10,030.0 (+0.30% gross > 0.21% cost).
+    assert monitor.on_tick(TradeTick(symbol="005930", price=10_060, volume=10, direction=TradeDirection.BUY, timestamp=t0)) is None
+    assert pos.trailing_activated is True
+
+    # Above floor (10,040) -> still holds
+    assert monitor.on_tick(TradeTick(symbol="005930", price=10_040, volume=10, direction=TradeDirection.SELL, timestamp=t0)) is None
+
+    # Touches floor (10,030) -> TRAILING_STOP triggers immediately to preserve net profit!
+    intent = monitor.on_tick(TradeTick(symbol="005930", price=10_030, volume=10, direction=TradeDirection.SELL, timestamp=t0))
+    assert intent is not None
+    assert intent.close_reason == CloseReason.TRAILING_STOP
+    assert intent.expected_price == 10_030
     assert pos.state == PositionState.CLOSING
 
 
@@ -332,4 +365,145 @@ def test_risk_manager_blocks_pending_sell_and_fallback_buys() -> None:
     )
     assert r_early_sell.approved is False
     assert r_early_sell.reject_reason == "pending_buy_order_in_progress"
+
+
+def test_risk_manager_cost_aware_weak_profit_sell_guard() -> None:
+    """Block non-surge LLM SELL in [0.0%, +0.35%] weak-profit zone below round-trip cost unless time_stop_sec elapsed."""
+    strategy = StrategyConfig(preset=PersonalityPreset.AGGRESSIVE)
+    rm = RiskManager(strategy)
+    monitor = PositionMonitor(strategy)
+    t0 = datetime(2026, 12, 23, 0, 10, 0, tzinfo=UTC)
+    monitor.open_position(symbol="005930", quantity=10, entry_avg_price=10_000.0, opened_at=t0)
+
+    sell_dec = LLMDecision(
+        action=ActionType.SELL,
+        confidence=0.80,
+        order_type=OrderType.MARKET,
+        limit_price=0,
+        allocation_pct=1.0,
+        take_profit_pct=1.5,
+        stop_loss_pct=0.8,
+        reason="모멘텀 둔화 청산",
+    )
+
+    # +0.20% gross (below 0.35% guard), held 60s (< 240s time_stop_sec):
+    # POSITION_PERIODIC & POSITION_VWAP_BREAK SELL must be blocked!
+    weak_snap = _snapshot(symbol="005930", best_bid=10_020, best_ask=10_030, last_price=10_020)
+    for trg in (TriggerType.POSITION_PERIODIC, TriggerType.POSITION_VWAP_BREAK):
+        r_blk = rm.evaluate_decision(
+            decision=sell_dec,
+            snapshot=weak_snap,
+            available_cash_krw=10_000_000,
+            total_equity_krw=10_000_000,
+            daily_realized_pnl_krw=0.0,
+            open_positions=monitor.positions,
+            now_kst=time(10, 0),
+            trigger_type=trg,
+            now=t0 + timedelta(seconds=60),
+        )
+        assert r_blk.approved is False
+        assert "weak_profit_below_cost_guard" in (r_blk.reject_reason or "")
+
+    # POSITION_SELL_SURGE (sharp sell bomb) MUST still be allowed even in +0.20% weak profit!
+    r_surge = rm.evaluate_decision(
+        decision=sell_dec,
+        snapshot=weak_snap,
+        available_cash_krw=10_000_000,
+        total_equity_krw=10_000_000,
+        daily_realized_pnl_krw=0.0,
+        open_positions=monitor.positions,
+        now_kst=time(10, 0),
+        trigger_type=TriggerType.POSITION_SELL_SURGE,
+        now=t0 + timedelta(seconds=60),
+    )
+    assert r_surge.approved is True
+
+    # After time_stop_sec (250s >= 240s), POSITION_PERIODIC SELL in +0.20% IS allowed!
+    r_time = rm.evaluate_decision(
+        decision=sell_dec,
+        snapshot=weak_snap,
+        available_cash_krw=10_000_000,
+        total_equity_krw=10_000_000,
+        daily_realized_pnl_krw=0.0,
+        open_positions=monitor.positions,
+        now_kst=time(10, 4),
+        trigger_type=TriggerType.POSITION_PERIODIC,
+        now=t0 + timedelta(seconds=250),
+    )
+    assert r_time.approved is True
+
+    # Above +0.35% (+0.40%) or in loss (-0.40%), POSITION_PERIODIC SELL IS allowed!
+    for px in (10_040, 9_960):
+        r_ok = rm.evaluate_decision(
+            decision=sell_dec,
+            snapshot=_snapshot(symbol="005930", best_bid=px, best_ask=px + 10, last_price=px),
+            available_cash_krw=10_000_000,
+            total_equity_krw=10_000_000,
+            daily_realized_pnl_krw=0.0,
+            open_positions=monitor.positions,
+            now_kst=time(10, 0),
+            trigger_type=TriggerType.POSITION_PERIODIC,
+            now=t0 + timedelta(seconds=60),
+        )
+        assert r_ok.approved is True
+
+
+def test_risk_manager_max_daily_trades_and_lunch_blackout_window() -> None:
+    """Verify max_daily_trades cap (12) and configurable entry_blackout_windows (default 11:30-14:00 KST)."""
+    strategy = StrategyConfig(preset=PersonalityPreset.AGGRESSIVE)
+    rm = RiskManager(strategy)
+
+    # 1. Inside lunch blackout (12:15 KST) -> BUY blocked
+    r_lunch = rm.evaluate_decision(
+        decision=_buy_decision(),
+        snapshot=_snapshot(),
+        available_cash_krw=10_000_000,
+        total_equity_krw=10_000_000,
+        daily_realized_pnl_krw=0.0,
+        open_positions={},
+        now_kst=time(12, 15),
+    )
+    assert r_lunch.approved is False
+    assert "entry_blackout_window(11:30-14:00" in (r_lunch.reject_reason or "")
+
+    # 2. Boundary 14:00 KST -> BUY approved
+    r_after = rm.evaluate_decision(
+        decision=_buy_decision(),
+        snapshot=_snapshot(),
+        available_cash_krw=10_000_000,
+        total_equity_krw=10_000_000,
+        daily_realized_pnl_krw=0.0,
+        open_positions={},
+        now_kst=time(14, 0),
+    )
+    assert r_after.approved is True
+
+    # 3. Daily max trades cap (12) reached -> BUY blocked
+    r_max = rm.evaluate_decision(
+        decision=_buy_decision(),
+        snapshot=_snapshot(),
+        available_cash_krw=10_000_000,
+        total_equity_krw=10_000_000,
+        daily_realized_pnl_krw=0.0,
+        open_positions={},
+        now_kst=time(14, 5),
+        daily_trade_count=12,
+    )
+    assert r_max.approved is False
+    assert "max_daily_trades_reached" in (r_max.reject_reason or "")
+
+    # 4. Disabling blackout windows via config permits 12:15 KST entries
+    strategy_no_bo = StrategyConfig(preset=PersonalityPreset.AGGRESSIVE)
+    strategy_no_bo.risk.entry_blackout_windows = []
+    rm_no_bo = RiskManager(strategy_no_bo)
+    r_ok = rm_no_bo.evaluate_decision(
+        decision=_buy_decision(),
+        snapshot=_snapshot(),
+        available_cash_krw=10_000_000,
+        total_equity_krw=10_000_000,
+        daily_realized_pnl_krw=0.0,
+        open_positions={},
+        now_kst=time(12, 15),
+    )
+    assert r_ok.approved is True
 

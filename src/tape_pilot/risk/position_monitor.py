@@ -143,6 +143,7 @@ class PositionMonitor:
             stop_loss_pct=clamped_sl,
             trailing_stop_pct=trailing,
             trailing_activation_pct=risk.trailing_stop_activation_pct,
+            trailing_min_profit_pct=risk.trailing_min_profit_pct,
             trailing_activated=False,
             high_water_mark=entry_avg_price,
             state=PositionState.OPEN,
@@ -399,17 +400,27 @@ class PositionMonitor:
                 reason=f"Hard TP hit (+{pnl_pct:.2f}% >= +{pos.take_profit_pct:.2f}%)",
             )
 
-        # 4. Trailing Stop (active only after peak profit >= activation_pct)
+        # 4. Trailing Stop (active only after peak profit >= activation_pct, with min-profit floor)
         if pos.trailing_activated and pos.trailing_stop_pct is not None:
+            peak_stop_price = pos.high_water_mark * (1.0 - (pos.trailing_stop_pct / 100.0))
+            floor_stop_price = (
+                pos.entry_avg_price * (1.0 + (pos.trailing_min_profit_pct / 100.0))
+                if 0.0 < pos.trailing_min_profit_pct < pos.trailing_activation_pct
+                else 0.0
+            )
+            effective_stop_price = max(peak_stop_price, floor_stop_price)
             drawdown_pct = pos.drawdown_from_peak_pct(price)
-            if drawdown_pct >= pos.trailing_stop_pct:
+            if price <= effective_stop_price + 1e-9:
+                hit_floor = floor_stop_price > peak_stop_price and floor_stop_price > 0.0
                 logger.info(
-                    "[%s] TRAILING_STOP triggered (peak=%.0f, cur=%d, dd=%.2f%% >= %.2f%%)",
+                    "[%s] TRAILING_STOP triggered (peak=%.0f, cur=%d, pnl=%+.2f%%, dd=%.2f%%, stop_px=%.1f, floor=%s)",
                     norm,
                     pos.high_water_mark,
                     tick.price,
+                    pnl_pct,
                     drawdown_pct,
-                    pos.trailing_stop_pct,
+                    effective_stop_price,
+                    hit_floor,
                 )
                 return self.request_close(
                     norm,
@@ -417,8 +428,12 @@ class PositionMonitor:
                     close_reason=CloseReason.TRAILING_STOP,
                     order_type=OrderType.MARKET,
                     reason=(
-                        f"Trailing stop hit (peak={pos.high_water_mark:.0f}, "
-                        f"dd=-{drawdown_pct:.2f}%)"
+                        f"Trailing min-profit floor hit (pnl={pnl_pct:+.2f}% <= +{pos.trailing_min_profit_pct:.2f}%)"
+                        if hit_floor
+                        else (
+                            f"Trailing stop hit (peak={pos.high_water_mark:.0f}, "
+                            f"dd=-{drawdown_pct:.2f}%, pnl={pnl_pct:+.2f}%)"
+                        )
                     ),
                 )
 

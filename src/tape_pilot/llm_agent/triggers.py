@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta, timezone
 
 from tape_pilot.config import StrategyConfig
 from tape_pilot.models.decision import TriggerEvent, TriggerType
@@ -13,6 +13,7 @@ from tape_pilot.models.order import Position, PositionState
 from tape_pilot.models.symbol import normalize_symbol
 
 logger = logging.getLogger(__name__)
+_KST = timezone(timedelta(hours=9))
 
 
 @dataclass(slots=True)
@@ -57,10 +58,20 @@ class TriggerEngine:
         self._strategy = strategy
         self._states: dict[str, _SymbolTriggerState] = {}
         self._trade_history: dict[str, _SymbolTradeHistory] = {}
+        self._daily_entry_count: int = 0
 
     @property
     def strategy(self) -> StrategyConfig:
         return self._strategy
+
+    @property
+    def daily_entry_count(self) -> int:
+        """Return total intraday position entries opened across all symbols."""
+        return self._daily_entry_count
+
+    def set_daily_entry_count(self, count: int) -> None:
+        """Initialize or restore intraday entry count (e.g. from SQLite on mid-day restart)."""
+        self._daily_entry_count = max(self._daily_entry_count, max(0, int(count)))
 
     def register_symbol(self, symbol: str, *, subscribed_at: datetime | None = None) -> None:
         """Record when a symbol's 0B/0D subscription started for 5s warmup tracking."""
@@ -91,6 +102,7 @@ class TriggerEngine:
         norm = normalize_symbol(symbol)
         hist = self._trade_history.setdefault(norm, _SymbolTradeHistory())
         hist.entry_count += 1
+        self._daily_entry_count += 1
         self.reset_position_timers(norm)
         return max(0, hist.entry_count - 1)
 
@@ -137,10 +149,14 @@ class TriggerEngine:
         has_pending_buy: bool = False,
         has_pending_sell: bool = False,
         now: datetime | None = None,
+        now_kst: time | None = None,
+        daily_trade_count: int | None = None,
     ) -> TriggerEvaluation:
         """Evaluate whether a symbol snapshot should invoke the Stage-2 LLM."""
         ref = now or snapshot.timestamp or datetime.now(UTC)
-        state = self._get_or_init_state(snapshot, ref)
+        ref_utc = ref if ref.tzinfo is not None else ref.replace(tzinfo=UTC)
+        ref_kst = now_kst or ref_utc.astimezone(_KST).time()
+        state = self._get_or_init_state(snapshot, ref_utc)
 
         prev_bid_3 = state.prev_bid_total_3
         current_bid_3 = snapshot.orderbook.bid_total_3
@@ -159,9 +175,18 @@ class TriggerEngine:
                     position=position,
                     state=state,
                     prev_bid_3=prev_bid_3,
-                    now=ref,
+                    now=ref_utc,
                 )
-            return self._evaluate_entry(snapshot=snapshot, state=state, now=ref)
+            effective_daily_trades = (
+                self._daily_entry_count if daily_trade_count is None else daily_trade_count
+            )
+            return self._evaluate_entry(
+                snapshot=snapshot,
+                state=state,
+                now=ref_utc,
+                now_kst=ref_kst,
+                daily_trade_count=effective_daily_trades,
+            )
         finally:
             if current_bid_3 > 0:
                 state.prev_bid_total_3 = current_bid_3
@@ -172,8 +197,11 @@ class TriggerEngine:
         snapshot: FeatureSnapshot,
         state: _SymbolTriggerState,
         now: datetime,
+        now_kst: time,
+        daily_trade_count: int,
     ) -> TriggerEvaluation:
         cfg = self._strategy.triggers
+        risk = self._strategy.risk
         preset_cfg = self._strategy.active_trigger_preset
         ob = snapshot.orderbook
         flow = snapshot.trade_flow
@@ -187,6 +215,17 @@ class TriggerEngine:
         ):
             reason = "fallback_trading_disabled(detection_source=fallback)"
             logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+            return TriggerEvaluation(triggered=False, block_reason=reason)
+
+        blackout = risk.active_blackout_window(now_kst)
+        if blackout is not None:
+            reason = f"entry_blackout_window({blackout}, now={now_kst.strftime('%H:%M')})"
+            logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+            return TriggerEvaluation(triggered=False, block_reason=reason)
+
+        if risk.max_daily_trades > 0 and daily_trade_count >= risk.max_daily_trades:
+            reason = f"max_daily_trades_reached({daily_trade_count}>={risk.max_daily_trades})"
+            logger.info("[%s] Trigger blocked: %s", snapshot.symbol, reason)
             return TriggerEvaluation(triggered=False, block_reason=reason)
 
         hist = self._trade_history.get(norm)
@@ -268,30 +307,57 @@ class TriggerEngine:
                 logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
                 return TriggerEvaluation(triggered=False, block_reason=reason)
 
-        # --- Entry Firing Conditions (all 4 must hold) ---
-        if flow.buy_vol_ratio_10s < preset_cfg.min_buy_vol_ratio_10s:
+        # --- Entry Firing Conditions (all 4 must hold; fast-track enforces stricter VWAP/flow bar) ---
+        is_fast_track = not state.first_entry_evaluated
+        min_buy_ratio = (
+            max(preset_cfg.min_buy_vol_ratio_10s, cfg.fast_track_min_buy_vol_ratio_10s)
+            if is_fast_track
+            else preset_cfg.min_buy_vol_ratio_10s
+        )
+        if flow.buy_vol_ratio_10s < min_buy_ratio:
             return TriggerEvaluation(
                 triggered=False,
                 block_reason=(
-                    f"low_buy_ratio_10s({flow.buy_vol_ratio_10s:.2f}<"
-                    f"{preset_cfg.min_buy_vol_ratio_10s})"
+                    f"low_buy_ratio_10s({flow.buy_vol_ratio_10s:.2f}<{min_buy_ratio})"
                 ),
             )
 
-        strength_ok = (
-            flow.exec_strength_10s >= preset_cfg.min_exec_strength_10s
-            or flow.exec_strength_diff_10s >= preset_cfg.min_exec_strength_delta_pp
-        )
-        if not strength_ok:
-            return TriggerEvaluation(
-                triggered=False,
-                block_reason=(
-                    f"weak_exec_strength(str_10s={flow.exec_strength_10s:.1f}<"
-                    f"{preset_cfg.min_exec_strength_10s} and "
-                    f"diff={flow.exec_strength_diff_10s:+.1f}%p<"
-                    f"{preset_cfg.min_exec_strength_delta_pp}%p)"
-                ),
+        if is_fast_track:
+            if px.vwap_deviation_pct < cfg.fast_track_min_vwap_gap_pct:
+                return TriggerEvaluation(
+                    triggered=False,
+                    block_reason=(
+                        f"fast_track_weak_vwap_gap(vwap_gap={px.vwap_deviation_pct:.2f}%<"
+                        f"{cfg.fast_track_min_vwap_gap_pct}%)"
+                    ),
+                )
+            min_ft_strength = max(
+                preset_cfg.min_exec_strength_10s,
+                cfg.fast_track_min_exec_strength_10s,
             )
+            if flow.exec_strength_10s < min_ft_strength:
+                return TriggerEvaluation(
+                    triggered=False,
+                    block_reason=(
+                        f"fast_track_weak_exec_strength(str_10s={flow.exec_strength_10s:.1f}<"
+                        f"{min_ft_strength})"
+                    ),
+                )
+        else:
+            strength_ok = (
+                flow.exec_strength_10s >= preset_cfg.min_exec_strength_10s
+                or flow.exec_strength_diff_10s >= preset_cfg.min_exec_strength_delta_pp
+            )
+            if not strength_ok:
+                return TriggerEvaluation(
+                    triggered=False,
+                    block_reason=(
+                        f"weak_exec_strength(str_10s={flow.exec_strength_10s:.1f}<"
+                        f"{preset_cfg.min_exec_strength_10s} and "
+                        f"diff={flow.exec_strength_diff_10s:+.1f}%p<"
+                        f"{preset_cfg.min_exec_strength_delta_pp}%p)"
+                    ),
+                )
 
         if flow.ticks_per_sec_10s < preset_cfg.min_tps_10s:
             return TriggerEvaluation(
@@ -327,7 +393,6 @@ class TriggerEngine:
             )
 
         # All entry gates and conditions satisfied!
-        is_fast_track = not state.first_entry_evaluated
         state.first_entry_evaluated = True
         state.last_entry_trigger_at = now
 
@@ -390,7 +455,12 @@ class TriggerEngine:
             return TriggerEvaluation(triggered=False, block_reason=reason)
 
         # Minimum hold grace period for ALL LLM exit triggers (0ms PositionMonitor TP/SL/Trailing stays active)
-        held_sec = max(0.0, (now - position.opened_at).total_seconds())
+        opened_ref = (
+            position.opened_at
+            if position.opened_at.tzinfo is not None
+            else position.opened_at.replace(tzinfo=UTC)
+        )
+        held_sec = max(0.0, (now - opened_ref).total_seconds())
         if held_sec < cfg.min_hold_sec_for_llm_exit:
             reason = f"min_hold_grace(held={held_sec:.1f}s<{cfg.min_hold_sec_for_llm_exit:.0f}s)"
             logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
@@ -401,7 +471,8 @@ class TriggerEngine:
         urgent_reason = ""
 
         cur_px = float(px.last_price or ob.best_bid or 0)
-        in_loss = cur_px > 0 and position.unrealized_pnl_pct(cur_px) < 0.0
+        pnl_pct = position.unrealized_pnl_pct(cur_px) if cur_px > 0 else 0.0
+        in_loss = cur_px > 0 and pnl_pct < 0.0
         peak_dd_pct = position.drawdown_from_peak_pct(cur_px) if cur_px > 0 else 0.0
         pulling_back_from_peak = (
             cur_px > 0
@@ -419,11 +490,20 @@ class TriggerEngine:
                 f"urgent_sell_surge(buy_ratio_10s={flow.buy_vol_ratio_10s:.2f}"
                 f"<={cfg.urgent_sell_buy_ratio_threshold}, "
                 f"tps={flow.ticks_per_sec_10s:.1f}>={cfg.urgent_sell_min_tps_10s}, "
-                f"pnl={position.unrealized_pnl_pct(cur_px):+.2f}%, dd=-{peak_dd_pct:.2f}%)"
+                f"pnl={pnl_pct:+.2f}%, dd=-{peak_dd_pct:.2f}%)"
             )
-        elif px.vwap > 0 and px.vwap_deviation_pct < 0.0:
+        elif (
+            px.vwap > 0
+            and px.vwap_deviation_pct <= cfg.urgent_vwap_break_pct
+            and cur_px > 0
+            and pnl_pct <= cfg.urgent_vwap_break_min_loss_pct
+        ):
             urgent_type = TriggerType.POSITION_VWAP_BREAK
-            urgent_reason = f"urgent_vwap_breakdown(vwap_gap={px.vwap_deviation_pct:.2f}%<0)"
+            urgent_reason = (
+                f"urgent_vwap_breakdown(vwap_gap={px.vwap_deviation_pct:.2f}%<="
+                f"{cfg.urgent_vwap_break_pct:.2f}%, pnl={pnl_pct:+.2f}%<="
+                f"{cfg.urgent_vwap_break_min_loss_pct:.2f}%)"
+            )
         elif prev_bid_3 is not None and prev_bid_3 > 0 and ob.bid_total_3 >= 0:
             drop_pct = ((prev_bid_3 - ob.bid_total_3) / prev_bid_3) * 100.0
             if drop_pct >= cfg.urgent_bid_top3_drop_pct:
@@ -466,17 +546,30 @@ class TriggerEngine:
                 ),
             )
 
-        # --- Regular Periodic Position Review (every 20s) ---
-        last_ref = state.last_position_review_at or position.opened_at
+        # --- Regular Periodic Position Review (90s; skip noise band unless held >= time_stop_sec) ---
+        last_ref = state.last_position_review_at or opened_ref
         since_review = (now - last_ref).total_seconds()
         if since_review >= cfg.position_review_interval_seconds:
+            in_noise_band = (
+                cur_px > 0
+                and cfg.periodic_noise_min_pnl_pct < pnl_pct < cfg.periodic_noise_max_pnl_pct
+            )
+            if in_noise_band and held_sec < cfg.time_stop_sec:
+                reason = (
+                    f"periodic_noise_band(pnl={pnl_pct:+.2f}% in "
+                    f"({cfg.periodic_noise_min_pnl_pct:+.2f}%, {cfg.periodic_noise_max_pnl_pct:+.2f}%), "
+                    f"held={held_sec:.0f}s<{cfg.time_stop_sec:.0f}s)"
+                )
+                logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+                return TriggerEvaluation(triggered=False, block_reason=reason)
+
             state.last_position_review_at = now
             return TriggerEvaluation(
                 triggered=True,
                 event=TriggerEvent(
                     symbol=snapshot.symbol,
                     trigger_type=TriggerType.POSITION_PERIODIC,
-                    reason=f"periodic_position_review(elapsed={since_review:.1f}s)",
+                    reason=f"periodic_position_review(elapsed={since_review:.1f}s, held={held_sec:.0f}s)",
                     snapshot=event_snapshot,
                     triggered_at=now,
                 ),

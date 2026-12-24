@@ -100,8 +100,18 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.triggers.for_preset(PersonalityPreset.NEUTRAL).entry_cooldown_seconds == 30
     assert strategy.triggers.post_exit_cooldown_sec == pytest.approx(180.0)
     assert strategy.triggers.max_reentries_per_symbol == 2
-    assert strategy.triggers.min_hold_sec_for_llm_exit == pytest.approx(20.0)
+    assert strategy.triggers.min_hold_sec_for_llm_exit == pytest.approx(45.0)
+    assert strategy.triggers.position_review_interval_seconds == 90
+    assert strategy.triggers.time_stop_sec == pytest.approx(240.0)
+    assert strategy.triggers.periodic_noise_min_pnl_pct == pytest.approx(-0.30)
+    assert strategy.triggers.periodic_noise_max_pnl_pct == pytest.approx(0.50)
+    assert strategy.triggers.urgent_vwap_break_pct == pytest.approx(-0.30)
+    assert strategy.triggers.urgent_vwap_break_min_loss_pct == pytest.approx(-0.25)
     assert strategy.triggers.urgent_sell_min_tps_10s == pytest.approx(2.0)
+    assert strategy.triggers.min_vwap_gap_pct == pytest.approx(0.15)
+    assert strategy.triggers.fast_track_min_vwap_gap_pct == pytest.approx(0.15)
+    assert strategy.triggers.fast_track_min_buy_vol_ratio_10s == pytest.approx(0.65)
+    assert strategy.triggers.fast_track_min_exec_strength_10s == pytest.approx(140.0)
 
     assert strategy.screener.mode.value == "condition"
     assert strategy.screener.allow_fallback_trading is False
@@ -114,13 +124,30 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert "005930" in strategy.screener.fallback_watchlist
 
     assert strategy.risk.max_positions == 3
+    assert strategy.risk.max_daily_trades == 12
     assert strategy.risk.max_allocation_pct == pytest.approx(0.20)
     assert strategy.risk.daily_max_loss_pct == pytest.approx(-5.0)
     assert strategy.risk.entry_start == time(9, 2)
     assert strategy.risk.entry_end == time(15, 15)
+    assert strategy.risk.entry_blackout_windows == ["11:30-14:00"]
+    assert strategy.risk.active_blackout_window(time(12, 0)) == "11:30-14:00"
+    assert strategy.risk.active_blackout_window(time(14, 0)) is None
     assert strategy.risk.force_close == time(15, 18)
     assert strategy.risk.trailing_stop_enabled is True
-    assert strategy.risk.trailing_stop_pct == pytest.approx(0.5)
+    assert strategy.risk.trailing_stop_activation_pct == pytest.approx(0.9)
+    assert strategy.risk.trailing_stop_pct == pytest.approx(0.45)
+    assert strategy.risk.trailing_min_profit_pct == pytest.approx(0.30)
+    assert strategy.risk.llm_sell_weak_profit_guard_pct == pytest.approx(0.35)
+
+
+def test_risk_config_blackout_windows_validation_and_disable() -> None:
+    from tape_pilot.config import RiskConfig
+
+    disabled = RiskConfig(entry_blackout_windows=[])
+    assert disabled.active_blackout_window(time(12, 30)) is None
+
+    with pytest.raises(ValidationError, match="Blackout window"):
+        RiskConfig(entry_blackout_windows=["14:00-11:30"])
 
 
 def test_env_file_ignores_extra_third_party_keys_and_defaults_timeout_to_5s(tmp_path: Path) -> None:

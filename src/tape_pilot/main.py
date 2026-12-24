@@ -638,6 +638,9 @@ class TradingOrchestrator:
 
             # 5. Startup broker reconciliation & external WS login (paper/live)
             if mode in (BotMode.PAPER, BotMode.LIVE) and connect_external:
+                daily_summary = await self._repo.get_daily_summary()
+                if daily_summary.trade_count > 0:
+                    self._trigger_engine.set_daily_entry_count(daily_summary.trade_count)
                 summary, existing_positions = await self._broker.reconcile_on_startup()
                 self._account_summary = summary
                 holdings_val = sum(
@@ -973,6 +976,8 @@ class TradingOrchestrator:
                 has_pending_sell=has_pending_sell,
                 available_cash_krw=available_cash,
                 now=now,
+                now_kst=now_kst,
+                daily_trade_count=self._trigger_engine.daily_entry_count,
             )
         finally:
             self._in_flight_llm_symbols.discard(sym)
@@ -1012,9 +1017,12 @@ class TradingOrchestrator:
                 total_equity_krw=total_equity,
                 daily_realized_pnl_krw=realized_pnl,
                 daily_unrealized_pnl_krw=unrealized_pnl,
+                daily_trade_count=self._trigger_engine.daily_entry_count,
                 open_positions=latest_positions,
                 pending_buy_symbols=latest_pending_buys,
                 pending_sell_symbols=latest_pending_sells,
+                trigger_type=trig_event.trigger_type,
+                now=now,
                 now_kst=now_kst,
             )
             risk_approved = risk_check.approved

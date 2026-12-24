@@ -228,20 +228,35 @@ class TriggerConfig(BaseModel):
     warmup_seconds: float = Field(default=5.0, ge=0.0)
     min_ticks_10s: int = Field(default=5, ge=1)
     max_spread_ticks: int = Field(default=2, ge=1)
-    min_vwap_gap_pct: float = Field(default=0.0)
+    min_vwap_gap_pct: float = Field(default=0.15)
     max_vwap_gap_pct: float = Field(default=5.0)
+    fast_track_min_vwap_gap_pct: float = Field(default=0.15)
+    fast_track_min_buy_vol_ratio_10s: float = Field(default=0.65, ge=0.0, le=1.0)
+    fast_track_min_exec_strength_10s: float = Field(default=140.0, ge=0.0)
     fake_bid_ask_ratio_threshold: float = Field(default=3.5, gt=0.0)
     fake_buy_ratio_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
     stale_elapsed_seconds: float = Field(default=180.0, gt=0.0)
     stale_from_high_1m_pct: float = Field(default=-1.0, le=0.0)
     post_exit_cooldown_sec: float = Field(default=180.0, ge=0.0)
     max_reentries_per_symbol: int = Field(default=2, ge=0)
-    min_hold_sec_for_llm_exit: float = Field(default=20.0, ge=0.0)
-    position_review_interval_seconds: int = Field(default=20, ge=5)
+    min_hold_sec_for_llm_exit: float = Field(default=45.0, ge=0.0)
+    position_review_interval_seconds: int = Field(
+        default=90,
+        ge=5,
+        validation_alias=AliasChoices(
+            "position_review_interval_seconds",
+            "position_review_interval_sec",
+        ),
+    )
+    time_stop_sec: float = Field(default=240.0, ge=0.0)
+    periodic_noise_min_pnl_pct: float = Field(default=-0.30)
+    periodic_noise_max_pnl_pct: float = Field(default=0.50)
     urgent_debounce_seconds: float = Field(default=5.0, ge=1.0)
     urgent_sell_buy_ratio_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
     urgent_sell_min_tps_10s: float = Field(default=2.0, ge=0.0)
     urgent_sell_peak_drawdown_pct: float = Field(default=0.3, ge=0.0)
+    urgent_vwap_break_pct: float = Field(default=-0.30, le=0.0)
+    urgent_vwap_break_min_loss_pct: float = Field(default=-0.25, le=0.0)
     urgent_bid_top3_drop_pct: float = Field(default=50.0, gt=0.0, le=100.0)
     presets: dict[PersonalityPreset, TriggerPresetConfig] = Field(
         default_factory=_default_trigger_presets
@@ -258,23 +273,46 @@ def _parse_hhmm(value: str) -> time:
     return time(hour=int(parts[0]), minute=int(parts[1]))
 
 
+def _parse_blackout_window(window: str) -> tuple[time, time]:
+    parts = [p.strip() for p in window.split("-")]
+    if len(parts) != 2:
+        raise ValueError(f"Expected 'HH:MM-HH:MM' blackout window, got {window!r}")
+    start_t = _parse_hhmm(parts[0])
+    end_t = _parse_hhmm(parts[1])
+    if start_t >= end_t:
+        raise ValueError(f"Blackout window start must be < end, got {window!r}")
+    return start_t, end_t
+
+
 class RiskConfig(BaseModel):
     """Deterministic risk limits, trading hours, and trailing stop configuration."""
 
     max_positions: int = Field(default=3, ge=1, le=20)
+    max_daily_trades: int = Field(default=12, ge=0, le=500)
     max_allocation_pct: float = Field(default=0.20, gt=0.0, le=1.0)
     daily_max_loss_pct: float = Field(default=-5.0, lt=0.0, ge=-50.0)
     min_order_amount_krw: int = Field(default=100_000, ge=1_000)
     entry_start_time: str = Field(default="09:02")
     entry_end_time: str = Field(default="15:15")
+    entry_blackout_windows: list[str] = Field(default_factory=lambda: ["11:30-14:00"])
     force_close_time: str = Field(default="15:18")
     min_take_profit_pct: float = Field(default=0.6, gt=0.0)
     max_take_profit_pct: float = Field(default=4.0, gt=0.0)
     min_stop_loss_pct: float = Field(default=0.4, gt=0.0)
     max_stop_loss_pct: float = Field(default=2.0, gt=0.0)
     trailing_stop_enabled: bool = True
-    trailing_stop_pct: float = Field(default=0.5, gt=0.0, le=20.0)
-    trailing_stop_activation_pct: float = Field(default=0.6, ge=0.0, le=20.0)
+    trailing_stop_pct: float = Field(default=0.45, gt=0.0, le=20.0)
+    trailing_stop_activation_pct: float = Field(
+        default=0.9,
+        ge=0.0,
+        le=20.0,
+        validation_alias=AliasChoices(
+            "trailing_stop_activation_pct",
+            "trailing_activation_pct",
+        ),
+    )
+    trailing_min_profit_pct: float = Field(default=0.30, ge=0.0, le=20.0)
+    llm_sell_weak_profit_guard_pct: float = Field(default=0.35, ge=0.0, le=5.0)
     unfilled_order_timeout_seconds: int = Field(default=10, ge=1, le=120)
 
     @field_validator("entry_start_time", "entry_end_time", "force_close_time")
@@ -282,6 +320,18 @@ class RiskConfig(BaseModel):
     def _validate_time_format(cls, value: str) -> str:
         _parse_hhmm(value)
         return value
+
+    @field_validator("entry_blackout_windows")
+    @classmethod
+    def _validate_blackout_windows(cls, windows: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for raw in windows:
+            w = raw.strip()
+            if not w:
+                continue
+            _parse_blackout_window(w)
+            cleaned.append(w)
+        return cleaned
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> RiskConfig:
@@ -309,6 +359,14 @@ class RiskConfig(BaseModel):
     @property
     def force_close(self) -> time:
         return _parse_hhmm(self.force_close_time)
+
+    def active_blackout_window(self, current_kst: time) -> str | None:
+        """Return matching blackout window label (e.g. '11:30-14:00') if `current_kst` falls inside it."""
+        for window in self.entry_blackout_windows:
+            start_t, end_t = _parse_blackout_window(window)
+            if start_t <= current_kst < end_t:
+                return window
+        return None
 
 
 class ExecutionConfig(BaseModel):

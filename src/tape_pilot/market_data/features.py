@@ -274,6 +274,7 @@ class MarketDataEngine:
             low_1m=w1m.low,
             high_5m=w5m.high,
             low_5m=w5m.low,
+            session_open=buf.session_open,
             day_high=buf.day_high,
             day_low=buf.day_low,
             from_high_1m_pct=round(from_high_1m_pct, 4),

@@ -56,6 +56,75 @@ def test_ring_buffer_window_expiration_and_intraday_vwap() -> None:
     assert buf.vwap_deviation_pct == pytest.approx(expected_dev)
 
 
+def test_intraday_vwap_and_session_high_from_0b_fids_with_local_fallback() -> None:
+    """Kiwoom 0B FID 14*1e6 / FID 13 anchors real intraday VWAP and FID 16/17/18 anchors session OHLC immediately."""
+    t0 = datetime(2026, 12, 24, 1, 59, 3, tzinfo=UTC)
+    engine = MarketDataEngine()
+
+    # Exact Samsung Electronics live 0B probe packet: FID 14=814394 (백만원), FID 13=4449642 -> VWAP=183,024.61 KRW
+    live_tick = parse_ws_trade_tick(
+        "005930",
+        {
+            "10": "+183300",
+            "15": "+5",
+            "12": "+1.38",
+            "13": "4449642",
+            "14": "814394",
+            "16": "+184100",
+            "17": "+184400",
+            "18": "+181600",
+            "228": "101.76",
+        },
+        now=t0,
+    )
+    assert live_tick is not None
+    snap = engine.on_trade(live_tick)
+    buf = engine.get_buffer("005930")
+    assert buf is not None
+
+    expected_vwap = 814_394_000_000 / 4_449_642  # ~183,024.61 KRW (matches Kiwoom FID 620=183025)
+    assert buf.vwap == pytest.approx(expected_vwap, abs=0.01)
+    assert snap.price_context.vwap == pytest.approx(expected_vwap, abs=0.05)
+    assert snap.price_context.vwap_deviation_pct == pytest.approx(
+        ((183_300 - expected_vwap) / expected_vwap) * 100.0,
+        abs=0.005,
+    )
+    # Session open/high/low are initialized immediately from FID 16/17/18 (no 10s fake day-high illusion!)
+    assert buf.session_open == 184_100
+    assert buf.session_high == 184_400
+    assert snap.price_context.session_open == 184_100
+    assert snap.price_context.day_high == 184_400
+    assert snap.price_context.day_low == 181_600
+    assert snap.price_context.from_day_high_pct == pytest.approx(
+        ((183_300 - 184_400) / 184_400) * 100.0,
+        abs=0.005,
+    )
+
+    # New intraday tick above FID 17 advances session_high/day_high seamlessly
+    snap2 = engine.on_trade(
+        TradeTick(
+            symbol="005930",
+            price=184_600,
+            volume=10,
+            direction=TradeDirection.BUY,
+            cum_volume=4_449_652,
+            cum_trading_value=814_396_000_000,
+            session_open=184_100,
+            session_high=184_600,
+            session_low=181_600,
+            timestamp=t0 + timedelta(seconds=1),
+        )
+    )
+    assert snap2.price_context.day_high == 184_600
+    assert snap2.price_context.from_day_high_pct == pytest.approx(0.0)
+
+    # Fallback: when cum_volume/cum_trading_value are 0, SymbolMarketBuffer falls back to local VWAP
+    local_buf = SymbolMarketBuffer("000660")
+    local_buf.add_trade(TradeTick(symbol="000660", price=180_000, volume=100, direction=TradeDirection.BUY, timestamp=t0))
+    local_buf.add_trade(TradeTick(symbol="000660", price=181_000, volume=100, direction=TradeDirection.BUY, timestamp=t0 + timedelta(seconds=1)))
+    assert local_buf.vwap == pytest.approx(180_500.0)
+
+
 def test_orderbook_wall_detection_imbalance_and_krx_spread() -> None:
     # Bid level 2 has 1,000 vs others 100 -> avg = 280, multiplier = 1000/280 = 3.57 >= 2.5
     bids = [
