@@ -437,9 +437,18 @@ def parse_ws_fill(
     raw_side = str(values.get("907", "")).strip()
     side = OrderSide.BUY if raw_side in ("2", "매수", "+매수", "BUY") else OrderSide.SELL
 
+    order_qty = parse_padded_int(values.get("900"), absolute=True)
     unit_qty = parse_padded_int(values.get("915"), absolute=True)
-    cum_or_exec_qty = parse_padded_int(values.get("911"), absolute=True)
-    exec_qty = unit_qty if unit_qty > 0 else cum_or_exec_qty
+    cum_qty = parse_padded_int(values.get("911"), absolute=True)
+    exec_qty = unit_qty if unit_qty > 0 else cum_qty
+
+    raw_unfilled = values.get("902")
+    if raw_unfilled not in (None, ""):
+        unfilled_qty = parse_padded_int(raw_unfilled, absolute=True)
+    elif order_qty > 0 and (cum_qty > 0 or exec_qty > 0):
+        unfilled_qty = max(0, order_qty - (cum_qty if cum_qty > 0 else exec_qty))
+    else:
+        unfilled_qty = 0
 
     unit_price = parse_signed_price(values.get("914"))
     exec_price = unit_price if unit_price > 0 else parse_signed_price(values.get("910"))
@@ -450,11 +459,12 @@ def parse_ws_fill(
         symbol=symbol,
         side=side,
         status=str(values.get("913", "")).strip(),
-        order_qty=parse_padded_int(values.get("900"), absolute=True),
+        order_qty=order_qty,
         order_price=parse_signed_price(values.get("901")),
-        unfilled_qty=parse_padded_int(values.get("902"), absolute=True),
+        unfilled_qty=unfilled_qty,
         exec_price=exec_price,
         exec_qty=exec_qty,
+        cum_exec_qty=cum_qty if cum_qty > 0 else None,
         timestamp=now or datetime.now(UTC),
     )
 

@@ -142,6 +142,10 @@ class ReplayPaperBroker(BaseBroker):
             raise ValueError(
                 f"[{sym}] Duplicate SELL rejected while resting sell order is already active"
             )
+        if intent.side == OrderSide.SELL and sym in self.pending_buy_symbols:
+            raise ValueError(
+                f"[{sym}] Early SELL rejected while resting buy order is still in progress"
+            )
         order_id = f"sim_{uuid.uuid4().hex[:10]}"
         broker_no = f"PAPER-{uuid.uuid4().hex[:8].upper()}"
 

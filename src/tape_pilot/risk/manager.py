@@ -123,6 +123,7 @@ class RiskManager:
                 decision=decision,
                 snapshot=snapshot,
                 open_positions=open_positions,
+                pending_buy_symbols=pending_buy_symbols or set(),
                 pending_sell_symbols=pending_sell_symbols or set(),
                 decision_id=decision_id,
             )
@@ -148,10 +149,14 @@ class RiskManager:
         decision: LLMDecision,
         snapshot: FeatureSnapshot,
         open_positions: dict[str, Position],
+        pending_buy_symbols: set[str],
         pending_sell_symbols: set[str],
         decision_id: int | None,
     ) -> RiskCheckResult:
         # Circuit breaker and entry window NEVER block closing an existing position!
+        norm_pending_buy = {normalize_symbol(s) for s in pending_buy_symbols}
+        if symbol in norm_pending_buy:
+            return RiskCheckResult(approved=False, reject_reason="pending_buy_order_in_progress")
         norm_pending_sell = {normalize_symbol(s) for s in pending_sell_symbols}
         if symbol in norm_pending_sell:
             return RiskCheckResult(approved=False, reject_reason="pending_sell_order_in_progress")

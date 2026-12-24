@@ -319,3 +319,17 @@ def test_risk_manager_blocks_pending_sell_and_fallback_buys() -> None:
     assert r_sell.approved is False
     assert r_sell.reject_reason == "pending_sell_order_in_progress"
 
+    # Early SELL rejected when a BUY order is still in progress for the symbol
+    r_early_sell = rm.evaluate_decision(
+        decision=sell_dec,
+        snapshot=_snapshot(symbol="005380", best_bid=199_500, best_ask=199_600, last_price=199_500),
+        available_cash_krw=10_000_000,
+        total_equity_krw=10_000_000,
+        daily_realized_pnl_krw=0.0,
+        open_positions=monitor.positions,
+        pending_buy_symbols={"A005380"},
+        now_kst=time(10, 5),
+    )
+    assert r_early_sell.approved is False
+    assert r_early_sell.reject_reason == "pending_buy_order_in_progress"
+

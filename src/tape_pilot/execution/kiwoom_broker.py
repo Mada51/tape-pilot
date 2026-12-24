@@ -68,12 +68,14 @@ class KiwoomBroker(BaseBroker):
         position_monitor: PositionMonitor,
         ws_client: KiwoomWSClient | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        balance_post_close_grace_seconds: float = 5.0,
     ) -> None:
         self._strategy = strategy
         self._rest = rest_client
         self._ws = ws_client
         self._position_monitor = position_monitor
         self._sleep = sleep_fn
+        self._balance_post_close_grace_seconds = max(0.0, float(balance_post_close_grace_seconds))
 
         self._orders: dict[str, OrderRecord] = {}
         self._broker_to_internal: dict[str, str] = {}
@@ -184,6 +186,10 @@ class KiwoomBroker(BaseBroker):
         if intent.side == OrderSide.SELL and norm_sym in self.pending_sell_symbols:
             raise KiwoomOrderError(
                 f"[{norm_sym}] Duplicate SELL rejected while pending sell order is already active"
+            )
+        if intent.side == OrderSide.SELL and norm_sym in self.pending_buy_symbols:
+            raise KiwoomOrderError(
+                f"[{norm_sym}] Early SELL rejected while BUY order is still in progress"
             )
 
         now = datetime.now(UTC)
@@ -384,9 +390,22 @@ class KiwoomBroker(BaseBroker):
             self._broker_to_internal[fill.kiwoom_ord_no] = order_id
             self._order_costs[order_id] = (0.0, 0.0)
 
-        # Normalize incremental fill quantity safely whether WS 00 sent unit qty (FID 915) or cumulative qty (FID 911)
+        # Normalize incremental fill quantity identically for BOTH BUY and SELL orders, whether WS 00
+        # sent unit qty (FID 915), cumulative qty (FID 911), or order_qty/unfilled_qty (FID 900/902).
         inc_qty = fill.exec_qty
-        if fill.order_qty > 0 and 0 <= fill.unfilled_qty <= fill.order_qty:
+        if fill.cum_exec_qty is not None and fill.cum_exec_qty > 0:
+            if fill.cum_exec_qty <= record.filled_qty:
+                logger.debug(
+                    "[%s] Ignoring duplicate/stale WS 00 frame (cum_exec_qty=%d <= filled=%d)",
+                    symbol,
+                    fill.cum_exec_qty,
+                    record.filled_qty,
+                )
+                return
+            delta_from_cum = fill.cum_exec_qty - record.filled_qty
+            if fill.exec_qty == fill.cum_exec_qty or fill.exec_qty > delta_from_cum:
+                inc_qty = delta_from_cum
+        elif fill.order_qty > 0 and 0 <= fill.unfilled_qty <= fill.order_qty:
             expected_cum = fill.order_qty - fill.unfilled_qty
             if expected_cum > 0:
                 if expected_cum <= record.filled_qty:
@@ -397,9 +416,14 @@ class KiwoomBroker(BaseBroker):
                         record.filled_qty,
                     )
                     return
-                if fill.exec_qty == expected_cum and record.filled_qty > 0:
-                    inc_qty = expected_cum - record.filled_qty
+                delta_from_expected = expected_cum - record.filled_qty
+                if (
+                    (fill.exec_qty == expected_cum and record.filled_qty > 0)
+                    or fill.exec_qty > delta_from_expected
+                ):
+                    inc_qty = delta_from_expected
 
+        # Hard invariant: order.filled_qty <= order.req_qty for both BUY and SELL
         remaining_order_qty = max(0, record.req_qty - record.filled_qty)
         if remaining_order_qty <= 0:
             return
@@ -431,9 +455,7 @@ class KiwoomBroker(BaseBroker):
         cum_tax = round(prev_tax + tax_krw, 2)
         self._order_costs[record.order_id] = (cum_fee, cum_tax)
 
-        is_fully_filled = (fill.unfilled_qty == 0 and fill.order_qty > 0) or (
-            record.filled_qty >= record.req_qty
-        )
+        is_fully_filled = record.filled_qty >= record.req_qty
         record.status = OrderStatus.FILLED if is_fully_filled else OrderStatus.PARTIALLY_FILLED
         if is_fully_filled:
             self._cancel_timeout_task(record.order_id)
@@ -474,6 +496,8 @@ class KiwoomBroker(BaseBroker):
                 sell_tax_krw=tax_krw,
                 closed_at=fill.timestamp,
             )
+            if is_fully_filled and closed_pos is None:
+                self._position_monitor.record_external_close(symbol, closed_at=fill.timestamp)
             if closed_pos is not None and closed_pos.realized_pnl_krw is not None:
                 self._daily_realized_pnl_krw = round(
                     self._daily_realized_pnl_krw + closed_pos.realized_pnl_krw, 2
@@ -486,24 +510,62 @@ class KiwoomBroker(BaseBroker):
                 await ccb(closed_pos)
 
     async def handle_balance_event(self, balance: BalanceEvent) -> None:
-        """Synchronize WS `04` (잔고) event into PositionMonitor unless SELL/CLOSING is active."""
+        """Synchronize WS `04` (잔고) safely without creating ghost positions.
+
+        Guards:
+        1. Ignore `04` whenever any BUY or SELL order is in progress (WS `00` is authoritative).
+        2. Ignore `04` when an active position is `CLOSING`.
+        3. For an already-`OPEN` position, only update `high_water_mark` (never insert/clobber).
+        4. Ignore delayed `04` packets arriving within `balance_post_close_grace_seconds` (default 5s)
+           after `CLOSED` so settled sells never resurrect ghost `ws_04_balance` positions.
+        """
         symbol = normalize_symbol(balance.symbol)
         existing = self._position_monitor.get(symbol)
-        if symbol in self.pending_sell_symbols or (
-            existing is not None and existing.state == PositionState.CLOSING
-        ):
+
+        if symbol in self.pending_buy_symbols or symbol in self.pending_sell_symbols:
             logger.debug(
-                "[%s] Ignoring WS 04 balance update (qty=%d) while SELL/CLOSING is in progress",
+                "[%s] Ignoring WS 04 balance update (qty=%d) while BUY/SELL order is in progress",
                 symbol,
                 balance.quantity,
             )
             return
+
+        if existing is not None:
+            if existing.state != PositionState.OPEN:
+                logger.debug(
+                    "[%s] Ignoring WS 04 balance update (qty=%d) while position state=%s",
+                    symbol,
+                    balance.quantity,
+                    existing.state.value,
+                )
+                return
+            if balance.quantity > 0 and balance.current_price > 0:
+                existing.update_high_water_mark(float(balance.current_price))
+            return
+
+        if self._position_monitor.is_recently_closed(
+            symbol,
+            now=balance.timestamp,
+            grace_seconds=self._balance_post_close_grace_seconds,
+        ):
+            logger.debug(
+                "[%s] Ignoring delayed WS 04 balance update (qty=%d) within %.1fs post-close grace",
+                symbol,
+                balance.quantity,
+                self._balance_post_close_grace_seconds,
+            )
+            return
+
+        if balance.quantity <= 0 or balance.avg_entry_price <= 0:
+            return
+
         self._position_monitor.sync_from_balance(
             symbol=symbol,
             quantity=balance.quantity,
             avg_entry_price=balance.avg_entry_price,
             current_price=float(balance.current_price),
             detection_source="ws_04_balance",
+            allow_create=True,
         )
 
     async def close(self) -> None:

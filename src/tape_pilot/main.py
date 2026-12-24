@@ -452,10 +452,11 @@ class TradingOrchestrator:
         assert self._broker is not None
         closed_symbols: list[str] = []
         errors: dict[str, str] = {}
+        pending_buys = self._current_pending_buy_symbols()
         pending_sells = self._current_pending_sell_symbols()
 
         for sym, pos in list(self._position_monitor.positions.items()):
-            if pos.state != PositionState.OPEN or sym in pending_sells:
+            if pos.state != PositionState.OPEN or sym in pending_sells or sym in pending_buys:
                 continue
             ref_px = self._latest_price_for(sym) or int(round(pos.entry_avg_price))
             intent = self._position_monitor.request_close(
@@ -882,11 +883,13 @@ class TradingOrchestrator:
             await self._broker.update_trade(tick)
 
         # Step 1: Zero-latency PositionMonitor check (Hard SL / Hard TP / Trailing Stop / EOD)
+        # Never emit early SELL while a BUY or SELL order is still in progress for the symbol.
         now_kst = self._now_kst_time()
+        pending_buys = self._current_pending_buy_symbols()
         pending_sells = self._current_pending_sell_symbols()
         exit_intent = (
             None
-            if norm in pending_sells
+            if (norm in pending_buys or norm in pending_sells)
             else self._position_monitor.on_tick(tick, now_kst=now_kst)
         )
 
@@ -937,6 +940,11 @@ class TradingOrchestrator:
         if sym in self._in_flight_llm_symbols:
             return
 
+        has_pending_buy = sym in self._current_pending_buy_symbols()
+        if has_pending_buy:
+            self._dashboard_state.set_trigger_status(sym, "BLOCK: pending_buy_order_in_progress")
+            return
+
         has_pending_sell = sym in self._current_pending_sell_symbols()
         if has_pending_sell:
             self._dashboard_state.set_trigger_status(sym, "BLOCK: pending_sell_order_in_progress")
@@ -961,6 +969,7 @@ class TradingOrchestrator:
             eval_res = await self._agent.evaluate(
                 snapshot,
                 position=pos,
+                has_pending_buy=has_pending_buy,
                 has_pending_sell=has_pending_sell,
                 available_cash_krw=available_cash,
                 now=now,
@@ -984,8 +993,9 @@ class TradingOrchestrator:
             f"FIRED: {trig_event.trigger_type.value} -> {decision.action.value}",
         )
 
-        # Re-check pause & latest position / pending sell state after async LLM call
+        # Re-check pause & latest position / pending order state after async LLM call
         latest_positions = self._position_monitor.positions
+        latest_pending_buys = self._current_pending_buy_symbols()
         latest_pending_sells = self._current_pending_sell_symbols()
         if self._new_buys_paused and decision.action == ActionType.BUY:
             risk_approved = False
@@ -1003,7 +1013,7 @@ class TradingOrchestrator:
                 daily_realized_pnl_krw=realized_pnl,
                 daily_unrealized_pnl_krw=unrealized_pnl,
                 open_positions=latest_positions,
-                pending_buy_symbols=self._current_pending_buy_symbols(),
+                pending_buy_symbols=latest_pending_buys,
                 pending_sell_symbols=latest_pending_sells,
                 now_kst=now_kst,
             )
@@ -1051,7 +1061,10 @@ class TradingOrchestrator:
 
         # Execute approved BUY or SELL
         if approved_intent.side == OrderSide.SELL:
-            if sym in self._current_pending_sell_symbols():
+            if (
+                sym in self._current_pending_sell_symbols()
+                or sym in self._current_pending_buy_symbols()
+            ):
                 return
             locked_intent = self._position_monitor.request_close(
                 sym,
@@ -1108,6 +1121,7 @@ class TradingOrchestrator:
                     pos.position_id = await self._repo.open_position(pos)
                     self._trigger_engine.record_position_opened(sym, opened_at=fill.timestamp)
                 else:
+                    await self._repo.update_position_fill(pos)
                     self._trigger_engine.reset_position_timers(sym)
                 self._last_highest_persisted[sym] = pos.highest_price
             self._watchlist.mark_held(sym)
@@ -1160,6 +1174,7 @@ class TradingOrchestrator:
         await self._cancel_expired_limit_orders(now=ref_utc)
 
         # 2. KST 15:18 EOD forced market liquidation of all OPEN positions
+        pending_buys = self._current_pending_buy_symbols()
         pending_sells = self._current_pending_sell_symbols()
         if not self._eod_close_done and self._risk_manager.is_eod_force_close_time(ref_kst):
             latest_prices = {
@@ -1177,7 +1192,9 @@ class TradingOrchestrator:
                     len(eod_intents),
                 )
             for intent in eod_intents:
-                if intent.symbol in pending_sells:
+                if intent.symbol in pending_sells or intent.symbol in pending_buys:
+                    if intent.symbol in pending_buys:
+                        self._position_monitor.revert_closing(intent.symbol)
                     continue
                 try:
                     await self._submit_intent(intent, ts=ref_utc)
@@ -1189,9 +1206,10 @@ class TradingOrchestrator:
 
         # 3. Periodic 20s LLM re-evaluation for open positions (even during quiet tape)
         assert self._market_data is not None
+        pending_buys = self._current_pending_buy_symbols()
         pending_sells = self._current_pending_sell_symbols()
         for sym, pos in list(self._position_monitor.positions.items()):
-            if pos.state != PositionState.OPEN or sym in pending_sells:
+            if pos.state != PositionState.OPEN or sym in pending_sells or sym in pending_buys:
                 continue
             snap = self._market_data.get_snapshot(sym, now=ref_utc)
             if snap is not None:

@@ -379,6 +379,15 @@ def test_closing_position_and_pending_sell_block_all_llm_triggers() -> None:
     assert r_pending.triggered is False
     assert r_pending.block_reason == "pending_sell_order_in_progress"
 
+    r_pending_buy = engine.evaluate(
+        _make_snapshot(ts=t_after, last_price=70_500, buy_vol_ratio_10s=0.10, ticks_per_sec_10s=5.0),
+        position=closing_pos.model_copy(update={"state": PositionState.OPEN}),
+        has_pending_buy=True,
+        now=t_after,
+    )
+    assert r_pending_buy.triggered is False
+    assert r_pending_buy.block_reason == "pending_buy_order_in_progress"
+
 
 def test_post_exit_cooldown_reentry_count_and_max_reentries_cap() -> None:
     t0 = datetime(2026, 12, 23, 0, 10, 0, tzinfo=UTC)
