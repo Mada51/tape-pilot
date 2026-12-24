@@ -57,7 +57,7 @@ market_data:
 llm:
   thinking_level: "low"                  # 최신 google-genai thinking_level: minimal | low | medium | high | xhigh (thinking_budget 미사용)
   review_thinking_level: "medium"        # 사후 복기/정밀 분석용(Neon 계열) thinking_level
-  timeout_seconds: 3.0                   # LLM 호출 엄격 타임아웃 (초)
+  timeout_seconds: 5.0                   # LLM 호출 엄격 타임아웃 (초; Lightsail 실측 Helium LOW 웜 1.5~1.8s / 콜드 2.3~3.0s 반영)
   max_concurrent_calls: 3                # asyncio.Semaphore 동시 호출 제한
   temperature: 0.1                       # OpenAI 호환 프로바이더용 온도
 

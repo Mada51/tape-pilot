@@ -178,26 +178,100 @@ def _emit(out: TextIO, title: str, payload: Any) -> None:
     out.flush()
 
 
+async def _run_probe_calls(
+    *,
+    provider: GeminiProvider | OpenAICompatibleProvider,
+    strategy: StrategyConfig,
+    runs: int,
+    extra_fields: dict[str, Any],
+    out: TextIO,
+    label_prefix: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    snapshot, trigger = build_sample_snapshot()
+    sys_prompt = build_system_prompt(strategy.preset, strategy.active_preset)
+    payload_json = serialize_decision_json(
+        snapshot,
+        trigger_event=trigger,
+        position=None,
+        available_cash_krw=10_000_000,
+    )
+
+    run_count = max(1, runs)
+    run_summaries: list[dict[str, Any]] = []
+    for idx in range(run_count):
+        run_label = "cold" if idx == 0 else ("warm" if idx == 1 else f"warm_{idx}")
+        llm_result = await provider.decide(sys_prompt, payload_json)
+        entry: dict[str, Any] = {
+            "run": idx + 1,
+            "label": run_label,
+            **extra_fields,
+            "model": llm_result.model,
+            "timeout_seconds": provider.timeout_seconds,
+            "latency_ms": llm_result.latency_ms,
+            "strict_json_ok": not llm_result.is_fallback,
+            "is_fallback": llm_result.is_fallback,
+            "error": llm_result.error,
+            "usage": llm_result.usage.model_dump(),
+            "decision": llm_result.decision.model_dump(mode="json"),
+        }
+        run_summaries.append(entry)
+        _emit(
+            out,
+            f"{label_prefix} - Run {idx + 1}/{run_count} ({run_label}, {llm_result.latency_ms:.1f}ms)",
+            entry,
+        )
+
+    cold_ms = run_summaries[0]["latency_ms"]
+    warm_ms = run_summaries[-1]["latency_ms"] if len(run_summaries) >= 2 else cold_ms
+    diff_ms = round(warm_ms - cold_ms, 2)
+    improvement_pct = round(((cold_ms - warm_ms) / cold_ms) * 100.0, 1) if cold_ms > 0 else 0.0
+    comparison: dict[str, Any] = {
+        "model": provider.model,
+        "timeout_seconds": provider.timeout_seconds,
+        "runs": len(run_summaries),
+        "cold_latency_ms": cold_ms,
+        "warm_latency_ms": warm_ms if len(run_summaries) >= 2 else None,
+        "diff_ms": diff_ms if len(run_summaries) >= 2 else None,
+        "improvement_pct": improvement_pct if len(run_summaries) >= 2 else None,
+        "all_strict_json_ok": all(r["strict_json_ok"] for r in run_summaries),
+    }
+    _emit(out, f"Cold vs Warm Latency Comparison ({provider.model})", comparison)
+    return run_summaries, comparison
+
+
 async def run_llm_probe(
     *,
     settings: AppSettings,
     strategy: StrategyConfig,
     model_override: str | None = None,
     thinking_level_override: str | None = None,
+    timeout_override: float | None = None,
+    runs: int = 2,
     list_models: bool = True,
     model_filter: str = "",
     skip_infer: bool = False,
     genai_client: Any | None = None,
     out: TextIO = sys.stdout,
 ) -> dict[str, Any]:
-    """Run Gemini model discovery (`models.list()`) and sample strict-JSON latency probe."""
+    """Run Gemini model discovery (`models.list()`) and 2-call cold vs warm strict-JSON latency probe."""
     model_id = (model_override or settings.llm_model).strip()
     thinking_level = thinking_level_override or strategy.llm.thinking_level.value
+    effective_timeout = (
+        float(timeout_override)
+        if timeout_override is not None
+        else max(settings.llm_timeout_seconds, strategy.llm.timeout_seconds)
+    )
+    if effective_timeout <= 0:
+        raise ValueError("--timeout must be > 0")
+
     result_bundle: dict[str, Any] = {
         "provider": settings.llm_provider.value,
         "model": model_id,
         "thinking_level": thinking_level,
+        "timeout_seconds": effective_timeout,
         "models": [],
+        "runs": [],
+        "latency_comparison": None,
         "inference": None,
     }
 
@@ -221,69 +295,56 @@ async def run_llm_probe(
                 api_key=api_key,
                 model=model_id,
                 thinking_level=ThinkingLevelSetting(thinking_level.lower()),
-                timeout_seconds=max(settings.llm_timeout_seconds, strategy.llm.timeout_seconds),
+                timeout_seconds=effective_timeout,
                 genai_client=client,
             )
-            snapshot, trigger = build_sample_snapshot()
-            sys_prompt = build_system_prompt(strategy.preset, strategy.active_preset)
-            payload_json = serialize_decision_json(
-                snapshot,
-                trigger_event=trigger,
-                position=None,
-                available_cash_krw=10_000_000,
-            )
-            llm_result = await provider.decide(sys_prompt, payload_json)
-            infer_summary = {
-                "model": llm_result.model,
-                "thinking_level": provider.thinking_level.value,
-                "latency_ms": llm_result.latency_ms,
-                "strict_json_ok": not llm_result.is_fallback,
-                "is_fallback": llm_result.is_fallback,
-                "error": llm_result.error,
-                "usage": llm_result.usage.model_dump(),
-                "decision": llm_result.decision.model_dump(mode="json"),
-            }
-            result_bundle["inference"] = infer_summary
-            _emit(out, f"Sample Scalping Decision Probe ({model_id})", infer_summary)
+            try:
+                run_summaries, comparison = await _run_probe_calls(
+                    provider=provider,
+                    strategy=strategy,
+                    runs=runs,
+                    extra_fields={"thinking_level": provider.thinking_level.value},
+                    out=out,
+                    label_prefix=f"Sample Scalping Decision Probe ({model_id})",
+                )
+                result_bundle["runs"] = run_summaries
+                result_bundle["latency_comparison"] = comparison
+                result_bundle["inference"] = run_summaries[-1]
+            finally:
+                if genai_client is None:
+                    await provider.close()
     elif settings.llm_provider == LLMProviderType.OPENAI_COMPAT and not skip_infer:
         provider_oai = OpenAICompatibleProvider(
             base_url=settings.effective_openai_base_url,
             model=model_id,
             api_key=settings.openai_api_key.get_secret_value(),
             temperature=strategy.llm.temperature,
-            timeout_seconds=max(settings.llm_timeout_seconds, strategy.llm.timeout_seconds),
+            timeout_seconds=effective_timeout,
         )
         try:
-            snapshot, trigger = build_sample_snapshot()
-            sys_prompt = build_system_prompt(strategy.preset, strategy.active_preset)
-            payload_json = serialize_decision_json(
-                snapshot,
-                trigger_event=trigger,
-                position=None,
-                available_cash_krw=10_000_000,
+            run_summaries, comparison = await _run_probe_calls(
+                provider=provider_oai,
+                strategy=strategy,
+                runs=runs,
+                extra_fields={"base_url": settings.effective_openai_base_url},
+                out=out,
+                label_prefix=f"Sample OpenAI-Compatible Probe ({model_id})",
             )
-            llm_result = await provider_oai.decide(sys_prompt, payload_json)
-            infer_summary = {
-                "base_url": settings.effective_openai_base_url,
-                "model": llm_result.model,
-                "latency_ms": llm_result.latency_ms,
-                "strict_json_ok": not llm_result.is_fallback,
-                "is_fallback": llm_result.is_fallback,
-                "error": llm_result.error,
-                "usage": llm_result.usage.model_dump(),
-                "decision": llm_result.decision.model_dump(mode="json"),
-            }
-            result_bundle["inference"] = infer_summary
-            _emit(out, f"Sample OpenAI-Compatible Probe ({model_id})", infer_summary)
+            result_bundle["runs"] = run_summaries
+            result_bundle["latency_comparison"] = comparison
+            result_bundle["inference"] = run_summaries[-1]
         finally:
             await provider_oai.close()
 
     return result_bundle
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="List available Gemini models and probe scalping JSON latency with thinking_level."
+        description=(
+            "List available Gemini models and probe 2-call cold vs warm scalping JSON latency "
+            "with thinking_level."
+        )
     )
     parser.add_argument("--model", default=None, help="Override LLM_MODEL from .env")
     parser.add_argument(
@@ -291,6 +352,18 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         choices=[lvl.value for lvl in ThinkingLevelSetting],
         help="Override llm.thinking_level (default from config/strategy.yaml, e.g. low)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=5.0,
+        help="Strict LLM call timeout in seconds (default: 5.0)",
+    )
+    parser.add_argument(
+        "--runs",
+        type=int,
+        default=2,
+        help="Number of consecutive calls to compare cold vs warm latency (default: 2)",
     )
     parser.add_argument(
         "--list-models",
@@ -312,7 +385,7 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip sample inference call (useful with --list-models)",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> int:
@@ -326,6 +399,8 @@ def main() -> int:
                 strategy=strategy,
                 model_override=args.model,
                 thinking_level_override=args.thinking_level,
+                timeout_override=args.timeout,
+                runs=args.runs,
                 list_models=not args.no_list,
                 model_filter=args.filter,
                 skip_infer=args.skip_infer,
