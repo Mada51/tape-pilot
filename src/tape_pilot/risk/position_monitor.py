@@ -37,6 +37,7 @@ class PositionMonitor:
     def __init__(self, strategy: StrategyConfig) -> None:
         self._strategy = strategy
         self._positions: dict[str, Position] = {}
+        self._last_closed_at: dict[str, datetime] = {}
 
     @property
     def positions(self) -> dict[str, Position]:
@@ -50,6 +51,36 @@ class PositionMonitor:
 
     def get(self, symbol: str) -> Position | None:
         return self._positions.get(normalize_symbol(symbol))
+
+    def get_last_closed_at(self, symbol: str) -> datetime | None:
+        """Return timestamp when `symbol` was most recently closed, if any."""
+        return self._last_closed_at.get(normalize_symbol(symbol))
+
+    def record_external_close(self, symbol: str, *, closed_at: datetime | None = None) -> None:
+        """Record a recent close timestamp even if the position was already removed."""
+        norm = normalize_symbol(symbol)
+        if norm:
+            ts = closed_at or datetime.now(UTC)
+            self._last_closed_at[norm] = ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+
+    def is_recently_closed(
+        self,
+        symbol: str,
+        *,
+        now: datetime | None = None,
+        grace_seconds: float = 5.0,
+    ) -> bool:
+        """Return True if `symbol` closed within `grace_seconds` (or `now` predates close)."""
+        norm = normalize_symbol(symbol)
+        closed_at = self._last_closed_at.get(norm)
+        if closed_at is None:
+            return False
+        ref = now or datetime.now(UTC)
+        if closed_at.tzinfo is None:
+            closed_at = closed_at.replace(tzinfo=UTC)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=UTC)
+        return (ref - closed_at).total_seconds() < grace_seconds
 
     def _clamp_tp(self, proposed: float | None) -> float:
         risk = self._strategy.risk
@@ -87,7 +118,8 @@ class PositionMonitor:
         risk = self._strategy.risk
         existing = self._positions.get(norm)
 
-        if existing is not None and existing.state == PositionState.OPEN:
+        # Never clobber an active (OPEN or CLOSING) position with a duplicate OPEN entry
+        if existing is not None and existing.state != PositionState.CLOSED:
             total_qty = existing.quantity + quantity
             weighted_avg = (
                 (existing.entry_avg_price * existing.quantity) + (entry_avg_price * quantity)
@@ -119,6 +151,7 @@ class PositionMonitor:
             opened_at=opened_at or datetime.now(UTC),
         )
         self._positions[norm] = pos
+        self._last_closed_at.pop(norm, None)
         return pos
 
     def sync_from_balance(
@@ -129,6 +162,7 @@ class PositionMonitor:
         avg_entry_price: float,
         current_price: float = 0.0,
         detection_source: str = "startup_sync",
+        allow_create: bool = True,
     ) -> Position | None:
         """Synchronize position state from broker kt00018 startup or WS 04 balance event."""
         norm = normalize_symbol(symbol)
@@ -138,6 +172,8 @@ class PositionMonitor:
 
         existing = self._positions.get(norm)
         if existing is None:
+            if not allow_create:
+                return None
             pos = self.open_position(
                 symbol=norm,
                 quantity=quantity,
@@ -147,6 +183,9 @@ class PositionMonitor:
             if current_price > 0:
                 pos.update_high_water_mark(current_price)
             return pos
+
+        if existing.state != PositionState.OPEN:
+            return existing
 
         existing.quantity = quantity
         if avg_entry_price > 0:
@@ -295,6 +334,9 @@ class PositionMonitor:
         pos.realized_pnl_krw = round(net_pnl, 2)
         pos.realized_pnl_pct = round(pnl_pct, 4)
         pos.closed_at = closed_at or datetime.now(UTC)
+        self._last_closed_at[norm] = (
+            pos.closed_at if pos.closed_at.tzinfo is not None else pos.closed_at.replace(tzinfo=UTC)
+        )
         return pos
 
     def on_tick(

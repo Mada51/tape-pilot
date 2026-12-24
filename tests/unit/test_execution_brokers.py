@@ -580,3 +580,373 @@ async def test_kiwoom_broker_split_sell_fills_aggregate_into_single_closed_trade
             await limiter.close()
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_kiwoom_broker_buy_cumulative_911_sequence_keeps_filled_le_qty_and_blocks_early_sell(
+    tmp_path,
+) -> None:
+    """Reproduce real-DB 30-share BUY cumulative 911 sequence (10,11,16,18,21,22,24,29,30):
+
+    - Must normalize to filled_qty == 30 (NEVER 181!) with invariant filled_qty <= req_qty.
+    - While BUY is PARTIALLY_FILLED, early SELL & mid-BUY WS 04 balance frames must be blocked.
+    - SQLite must contain a single OPEN position row updated cleanly to qty=30 (no duplicates).
+    """
+    from tape_pilot.kiwoom.exceptions import KiwoomOrderError
+    from tape_pilot.kiwoom.schemas import parse_ws_fill
+    from tape_pilot.storage import Database, TradeRepository
+
+    strategy = StrategyConfig()
+    monitor = PositionMonitor(strategy)
+    db = Database(tmp_path / "buy_cum_911.db")
+    await db.connect()
+    repo = TradeRepository(db)
+    sell_rest_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sell_rest_calls
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(200, json={"return_code": 0, "token": "tok", "expires_in": 3600})
+        api_id = request.headers["api-id"]
+        if api_id == "kt10000":
+            return httpx.Response(200, json={"return_code": 0, "ord_no": "BUY-30", "dmst_stex_tp": "KRX"})
+        if api_id == "kt10001":
+            sell_rest_calls += 1
+            return httpx.Response(200, json={"return_code": 0, "ord_no": f"SELL-{sell_rest_calls}", "dmst_stex_tp": "KRX"})
+        return httpx.Response(200, json={"return_code": 0})
+
+    try:
+        async with httpx.AsyncClient(
+            base_url="https://mockapi.kiwoom.com",
+            transport=httpx.MockTransport(handler),
+        ) as http:
+            limiter = PriorityTokenBucketLimiter(rate_per_sec=100.0, capacity=20)
+            rest = KiwoomRESTClient(
+                base_url="https://mockapi.kiwoom.com",
+                auth=KiwoomAuthManager(base_url="https://mockapi.kiwoom.com", app_key="k", app_secret="s", http_client=http),
+                rate_limiter=limiter,
+                http_client=http,
+            )
+            broker = KiwoomBroker(strategy=strategy, rest_client=rest, position_monitor=monitor)
+
+            fills_recorded: list[FillEvent] = []
+
+            async def _on_fill(order: OrderRecord, fill: FillEvent) -> None:
+                await repo.record_fill_and_update_order(order, fill)
+                fills_recorded.append(fill)
+                if order.side == OrderSide.BUY:
+                    pos = monitor.get(order.symbol)
+                    if pos is not None:
+                        if pos.position_id is None:
+                            pos.position_id = await repo.open_position(pos)
+                        else:
+                            await repo.update_position_fill(pos)
+
+            broker.on_fill(_on_fill)
+
+            buy_order = await broker.submit_order(
+                OrderIntent(
+                    symbol="A005380",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.MARKET,
+                    quantity=30,
+                    expected_price=200_000,
+                    take_profit_pct=1.5,
+                    stop_loss_pct=0.8,
+                    detection_source="condition:TAPE_EARLY_BREAK",
+                )
+            )
+            assert "005380" in broker.pending_buy_symbols
+
+            # Real-DB cumulative FID 911 sequence for a 30-share BUY (without FID 915):
+            cum_sequence = [10, 11, 16, 18, 21, 22, 24, 29, 30]
+            expected_increments = [10, 1, 5, 2, 3, 1, 2, 5, 1]
+
+            for cum_qty in cum_sequence:
+                frame = parse_ws_fill(
+                    "A005380",
+                    {
+                        "9203": "BUY-30",
+                        "9001": "A005380",
+                        "907": "2",  # BUY
+                        "900": "30",
+                        "902": str(30 - cum_qty),
+                        "910": "+200000",
+                        "911": str(cum_qty),
+                    },
+                )
+                assert frame is not None
+                await broker.handle_fill_event(frame)
+                assert buy_order.filled_qty == cum_qty
+                assert buy_order.filled_qty <= buy_order.req_qty
+
+                if cum_qty < 30:
+                    assert buy_order.status == OrderStatus.PARTIALLY_FILLED
+                    assert "005380" in broker.pending_buy_symbols
+                    # Early SELL while BUY is incomplete MUST be rejected!
+                    with pytest.raises(KiwoomOrderError, match="Early SELL rejected"):
+                        await broker.submit_order(
+                            OrderIntent(
+                                symbol="005380",
+                                side=OrderSide.SELL,
+                                order_type=OrderType.MARKET,
+                                quantity=cum_qty,
+                                expected_price=200_000,
+                                close_reason=CloseReason.HARD_SL,
+                            )
+                        )
+                    # Mid-BUY WS 04 balance frame must NOT overwrite or create duplicate position
+                    await broker.handle_balance_event(
+                        BalanceEvent(
+                            symbol="A005380",
+                            quantity=99,
+                            avg_entry_price=199_000.0,
+                            current_price=200_000,
+                        )
+                    )
+                    assert monitor.get("005380").quantity == cum_qty  # type: ignore[union-attr]
+
+            # Duplicate final 00 frame after FILLED must be ignored
+            dup_final = parse_ws_fill(
+                "A005380",
+                {
+                    "9203": "BUY-30",
+                    "9001": "A005380",
+                    "907": "2",
+                    "900": "30",
+                    "902": "0",
+                    "910": "+200000",
+                    "911": "30",
+                },
+            )
+            assert dup_final is not None
+            await broker.handle_fill_event(dup_final)
+
+            assert sell_rest_calls == 0
+            assert buy_order.status == OrderStatus.FILLED
+            assert buy_order.filled_qty == 30
+            assert "005380" not in broker.pending_buy_symbols
+            assert [f.exec_qty for f in fills_recorded] == expected_increments
+            assert sum(f.exec_qty for f in fills_recorded) == 30
+
+            pos = monitor.get("005380")
+            assert pos is not None
+            assert pos.quantity == 30
+            assert pos.detection_source == "condition:TAPE_EARLY_BREAK"
+
+            # Verify SQLite orders, fills, and positions invariants
+            ord_row = await (
+                await db.connection.execute(
+                    "SELECT qty, filled_qty, status FROM orders WHERE internal_order_id = ?",
+                    (buy_order.order_id,),
+                )
+            ).fetchone()
+            assert ord_row is not None
+            assert int(ord_row["qty"]) == 30
+            assert int(ord_row["filled_qty"]) == 30
+            assert ord_row["status"] == "FILLED"
+
+            fill_sum_row = await (
+                await db.connection.execute(
+                    "SELECT COALESCE(SUM(fill_qty), 0) AS total_fill_qty FROM fills WHERE order_id = ?",
+                    (buy_order.order_id,),
+                )
+            ).fetchone()
+            assert fill_sum_row is not None
+            assert int(fill_sum_row["total_fill_qty"]) == 30
+
+            pos_rows = await (
+                await db.connection.execute(
+                    "SELECT id, qty, detection_source, status FROM positions WHERE symbol = '005380'"
+                )
+            ).fetchall()
+            assert len(pos_rows) == 1
+            assert int(pos_rows[0]["qty"]) == 30
+            assert pos_rows[0]["detection_source"] == "condition:TAPE_EARLY_BREAK"
+            assert pos_rows[0]["status"] == "OPEN"
+
+            await broker.close()
+            await limiter.close()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_kiwoom_broker_buy_prefers_unit_fid_915_914_and_dedups_against_911() -> None:
+    """When both FID 915/914 (unit) and FID 911/910 (cumulative) arrive on BUY, unit fields win without overshoot."""
+    from tape_pilot.kiwoom.schemas import parse_ws_fill
+
+    strategy = StrategyConfig()
+    monitor = PositionMonitor(strategy)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(200, json={"return_code": 0, "token": "tok", "expires_in": 3600})
+        return httpx.Response(200, json={"return_code": 0, "ord_no": "BUY-UNIT", "dmst_stex_tp": "KRX"})
+
+    async with httpx.AsyncClient(
+        base_url="https://mockapi.kiwoom.com",
+        transport=httpx.MockTransport(handler),
+    ) as http:
+        limiter = PriorityTokenBucketLimiter(rate_per_sec=100.0, capacity=20)
+        rest = KiwoomRESTClient(
+            base_url="https://mockapi.kiwoom.com",
+            auth=KiwoomAuthManager(base_url="https://mockapi.kiwoom.com", app_key="k", app_secret="s", http_client=http),
+            rate_limiter=limiter,
+            http_client=http,
+        )
+        broker = KiwoomBroker(strategy=strategy, rest_client=rest, position_monitor=monitor)
+        buy_order = await broker.submit_order(
+            OrderIntent(
+                symbol="005380",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=30,
+                expected_price=200_000,
+            )
+        )
+
+        # Split unit fills: 10@200,000, 1@200,500, 5@200,500, 14@201,000 -> total 30
+        frames = [
+            {"915": "10", "914": "+200000", "911": "10", "910": "+200000", "902": "20"},
+            {"915": "1", "914": "+200500", "911": "11", "910": "+200045", "902": "19"},
+            # Duplicate of frame #2 must be ignored via cum_exec_qty=11 <= filled_qty=11
+            {"915": "1", "914": "+200500", "911": "11", "910": "+200045", "902": "19"},
+            {"915": "5", "914": "+200500", "911": "16", "910": "+200188", "902": "14"},
+            {"915": "14", "914": "+201000", "911": "30", "910": "+200567", "902": "0"},
+        ]
+        for f in frames:
+            ev = parse_ws_fill(
+                "A005380",
+                {"9203": "BUY-UNIT", "9001": "A005380", "907": "2", "900": "30", **f},
+            )
+            assert ev is not None
+            await broker.handle_fill_event(ev)
+
+        assert buy_order.status == OrderStatus.FILLED
+        assert buy_order.filled_qty == 30
+        expected_avg = (10 * 200_000 + 6 * 200_500 + 14 * 201_000) / 30
+        assert buy_order.avg_fill_price == pytest.approx(expected_avg, abs=0.1)
+        pos = monitor.get("005380")
+        assert pos is not None and pos.quantity == 30
+
+        await broker.close()
+        await limiter.close()
+
+
+@pytest.mark.asyncio
+async def test_kiwoom_broker_ignores_delayed_04_balance_15ms_after_closed_no_ghost_position(
+    tmp_path,
+) -> None:
+    """Delayed WS 04 balance frame arriving 15ms (and 4.9s) after CLOSED must NOT spawn a ghost position."""
+    from datetime import timedelta
+
+    from tape_pilot.storage import Database, TradeRepository
+
+    strategy = StrategyConfig()
+    monitor = PositionMonitor(strategy)
+    db = Database(tmp_path / "ghost_04.db")
+    await db.connect()
+    repo = TradeRepository(db)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(200, json={"return_code": 0, "token": "tok", "expires_in": 3600})
+        return httpx.Response(200, json={"return_code": 0, "ord_no": "SELL-CLOSE", "dmst_stex_tp": "KRX"})
+
+    try:
+        async with httpx.AsyncClient(
+            base_url="https://mockapi.kiwoom.com",
+            transport=httpx.MockTransport(handler),
+        ) as http:
+            limiter = PriorityTokenBucketLimiter(rate_per_sec=100.0, capacity=20)
+            rest = KiwoomRESTClient(
+                base_url="https://mockapi.kiwoom.com",
+                auth=KiwoomAuthManager(base_url="https://mockapi.kiwoom.com", app_key="k", app_secret="s", http_client=http),
+                rate_limiter=limiter,
+                http_client=http,
+            )
+            broker = KiwoomBroker(
+                strategy=strategy,
+                rest_client=rest,
+                position_monitor=monitor,
+                balance_post_close_grace_seconds=5.0,
+            )
+
+            async def _on_closed(pos: Position) -> None:
+                await repo.close_position(pos)
+
+            broker.on_position_closed(_on_closed)
+
+            t_open = datetime(2026, 12, 23, 0, 14, 0, tzinfo=UTC)
+            t_close = datetime(2026, 12, 23, 0, 15, 0, tzinfo=UTC)
+
+            # Open & persist single position row (and verify calling repo.open_position again deduplicates)
+            pos = monitor.open_position(
+                symbol="005380",
+                quantity=30,
+                entry_avg_price=200_000.0,
+                detection_source="condition:TAPE_EARLY_BREAK",
+                opened_at=t_open,
+            )
+            pos.position_id = await repo.open_position(pos)
+            dedup_id = await repo.open_position(pos)
+            assert dedup_id == pos.position_id
+
+            # Close via SELL fill at t_close
+            sell_intent = monitor.request_close("005380", expected_price=201_000, close_reason=CloseReason.HARD_TP)
+            assert sell_intent is not None
+            await broker.submit_order(sell_intent)
+            await broker.handle_fill_event(
+                FillEvent(
+                    kiwoom_ord_no="SELL-CLOSE",
+                    symbol="A005380",
+                    side=OrderSide.SELL,
+                    order_qty=30,
+                    unfilled_qty=0,
+                    exec_price=201_000,
+                    exec_qty=30,
+                    timestamp=t_close,
+                )
+            )
+            assert monitor.get("005380") is None
+
+            # 15ms AFTER CLOSED: delayed WS 04 balance frame arrives with stale qty=30 -> MUST BE IGNORED!
+            await broker.handle_balance_event(
+                BalanceEvent(
+                    symbol="A005380",
+                    quantity=30,
+                    avg_entry_price=200_000.0,
+                    current_price=201_000,
+                    timestamp=t_close + timedelta(milliseconds=15),
+                )
+            )
+            assert monitor.get("005380") is None
+
+            # 4.9s AFTER CLOSED (still within 5.0s grace) -> STILL IGNORED!
+            await broker.handle_balance_event(
+                BalanceEvent(
+                    symbol="A005380",
+                    quantity=30,
+                    avg_entry_price=200_000.0,
+                    current_price=201_000,
+                    timestamp=t_close + timedelta(seconds=4.9),
+                )
+            )
+            assert monitor.get("005380") is None
+
+            # SQLite must have ONLY the 1 original CLOSED position row (0 ws_04_balance ghost rows)
+            pos_rows = await (
+                await db.connection.execute(
+                    "SELECT id, detection_source, status FROM positions WHERE symbol = '005380'"
+                )
+            ).fetchall()
+            assert len(pos_rows) == 1
+            assert pos_rows[0]["detection_source"] == "condition:TAPE_EARLY_BREAK"
+            assert pos_rows[0]["status"] == "CLOSED"
+
+            await broker.close()
+            await limiter.close()
+    finally:
+        await db.close()
+

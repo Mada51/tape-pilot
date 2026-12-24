@@ -185,8 +185,36 @@ class TradeRepository:
             return int(cursor.lastrowid)
 
     async def open_position(self, pos: Position) -> int:
-        """Insert a newly opened position and return its SQLite primary key."""
+        """Insert a newly opened position (or update existing active OPEN/CLOSING row for symbol)."""
+        norm_sym = normalize_symbol(pos.symbol)
         async with self._db.transaction() as tx:
+            existing_cur = await tx.execute(
+                """
+                SELECT id FROM positions
+                WHERE symbol = ? AND status IN ('OPEN', 'CLOSING')
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (norm_sym,),
+            )
+            existing_row = await existing_cur.fetchone()
+            if existing_row is not None:
+                existing_id = int(existing_row["id"])
+                await tx.execute(
+                    """
+                    UPDATE positions
+                    SET entry_price = ?, qty = ?, highest_price = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        float(pos.entry_avg_price),
+                        int(pos.quantity),
+                        float(pos.highest_price),
+                        existing_id,
+                    ),
+                )
+                return existing_id
+
             cursor = await tx.execute(
                 """
                 INSERT INTO positions (
@@ -195,7 +223,7 @@ class TradeRepository:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    normalize_symbol(pos.symbol),
+                    norm_sym,
                     pos.detection_source,
                     float(pos.entry_avg_price),
                     int(pos.quantity),
@@ -208,6 +236,25 @@ class TradeRepository:
             )
             assert cursor.lastrowid is not None
             return int(cursor.lastrowid)
+
+    async def update_position_fill(self, pos: Position) -> None:
+        """Persist updated quantity, average entry price, and highest price after a partial BUY fill."""
+        if pos.position_id is None:
+            return
+        async with self._db.transaction() as tx:
+            await tx.execute(
+                """
+                UPDATE positions
+                SET entry_price = ?, qty = ?, highest_price = ?
+                WHERE id = ?
+                """,
+                (
+                    float(pos.entry_avg_price),
+                    int(pos.quantity),
+                    float(pos.highest_price),
+                    int(pos.position_id),
+                ),
+            )
 
     async def update_position_highest(self, position_id: int, highest_price: float) -> None:
         """Persist updated intraday highest price for an open position."""

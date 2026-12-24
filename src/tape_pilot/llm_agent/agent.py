@@ -63,6 +63,7 @@ class LLMDecisionAgent:
         snapshot: FeatureSnapshot,
         *,
         position: Position | None = None,
+        has_pending_buy: bool = False,
         has_pending_sell: bool = False,
         available_cash_krw: int = 0,
         now: datetime | None = None,
@@ -71,6 +72,7 @@ class LLMDecisionAgent:
         trig_eval = self._trigger_engine.evaluate(
             snapshot,
             position=position,
+            has_pending_buy=has_pending_buy,
             has_pending_sell=has_pending_sell,
             now=now,
         )

@@ -129,6 +129,7 @@ class FillEvent(BaseModel):
     unfilled_qty: int = Field(default=0, ge=0)
     exec_price: int = Field(default=0, ge=0)
     exec_qty: int = Field(default=0, ge=0)
+    cum_exec_qty: int | None = Field(default=None, ge=0)
     expected_price: int = Field(default=0, ge=0)
     slippage_bps: float = 0.0
     fee_krw: float = Field(default=0.0, ge=0.0)

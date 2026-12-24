@@ -134,6 +134,7 @@ class TriggerEngine:
         snapshot: FeatureSnapshot,
         *,
         position: Position | None = None,
+        has_pending_buy: bool = False,
         has_pending_sell: bool = False,
         now: datetime | None = None,
     ) -> TriggerEvaluation:
@@ -144,6 +145,10 @@ class TriggerEngine:
         prev_bid_3 = state.prev_bid_total_3
         current_bid_3 = snapshot.orderbook.bid_total_3
         try:
+            if has_pending_buy:
+                reason = "pending_buy_order_in_progress"
+                logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
+                return TriggerEvaluation(triggered=False, block_reason=reason)
             if has_pending_sell:
                 reason = "pending_sell_order_in_progress"
                 logger.debug("[%s] Trigger blocked: %s", snapshot.symbol, reason)
