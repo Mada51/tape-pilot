@@ -10,7 +10,12 @@ from tape_pilot.market_data.features import (
     compute_orderbook_features,
     detect_orderbook_wall,
 )
-from tape_pilot.market_data.recorder import TickRecorder
+from tape_pilot.market_data.recorder import (
+    TickRecorder,
+    cleanup_expired_recordings,
+    compress_jsonl_file,
+    open_jsonl_text,
+)
 from tape_pilot.market_data.regime import MarketRegimeTracker
 from tape_pilot.market_data.ring_buffer import (
     SymbolMarketBuffer,
@@ -27,9 +32,12 @@ __all__ = [
     "SymbolMarketBuffer",
     "TickRecorder",
     "WindowTradeSummary",
+    "cleanup_expired_recordings",
+    "compress_jsonl_file",
     "compute_ema",
     "compute_exec_strength",
     "compute_orderbook_features",
     "detect_orderbook_wall",
     "floor_candle_bucket",
+    "open_jsonl_text",
 ]

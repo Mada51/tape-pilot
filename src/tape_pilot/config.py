@@ -145,6 +145,13 @@ class MarketDataConfig(BaseModel):
     max_ticks_per_symbol: int = Field(default=5000, ge=100)
     wall_volume_multiplier: float = Field(default=2.5, ge=1.1)
     record_ticks_in_paper: bool = False
+    compress_recordings: bool = True
+    recording_retention_days: int = Field(
+        default=30,
+        ge=1,
+        le=3650,
+        validation_alias=AliasChoices("recording_retention_days", "retention_days"),
+    )
     max_1m_candles: int = Field(default=120, ge=5, le=1000)
     max_3m_candles: int = Field(default=120, ge=20, le=1000)
     recent_3m_high_lookback: int = Field(default=10, ge=1, le=60)
@@ -180,6 +187,7 @@ class ProgramSupplyConfig(BaseModel):
 
     enabled: bool = True
     poll_interval_seconds: float = Field(default=25.0, ge=5.0, le=300.0)
+    fetch_sector_program_detail: bool = False
     block_on_net_sell_surge: bool = True
     net_sell_surge_5m_krw: int = Field(default=-1_000_000_000, le=0)
     stale_seconds: float = Field(default=120.0, ge=15.0, le=3600.0)
