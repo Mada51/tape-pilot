@@ -242,7 +242,8 @@ class TelemetryConfig(BaseModel):
     """Telemetry recording settings for post-market AI self-improvement (PR #7)."""
 
     record_blocked_signals: bool = True
-    blocked_signal_sample_interval_sec: float = Field(default=5.0, ge=0.0, le=300.0)
+    blocked_signal_sample_interval_sec: float = Field(default=60.0, ge=0.0, le=3600.0)
+    skip_after_hours_blocked_signals: bool = True
 
 
 class ThinkingLevelSetting(StrEnum):
@@ -590,6 +591,15 @@ class AppSettings(BaseSettings):
     dashboard_enabled: bool = True
     dashboard_host: str = "127.0.0.1"
     dashboard_port: int = Field(default=8000, ge=1, le=65535)
+    dashboard_username: str = ""
+    dashboard_password: SecretStr = SecretStr("")
+
+    @property
+    def dashboard_basic_auth_enabled(self) -> bool:
+        return bool(
+            self.dashboard_username.strip()
+            and self.dashboard_password.get_secret_value().strip()
+        )
 
     @field_validator("log_file_path", mode="before")
     @classmethod

@@ -90,8 +90,9 @@ kiwoom:
   real_min_request_interval_sec: 0.25    # 실서버(api.kiwoom.com) 전역 최소 REST 호출 간격 (초)
 
 telemetry:
-  record_blocked_signals: true           # Stage-1 주요 차단 시그널 SQLite blocked_signals 샘플링 저장 (PR #7용)
-  blocked_signal_sample_interval_sec: 5.0 # (종목, 차단키)당 최소 기록 간격 (초)
+  record_blocked_signals: true            # Stage-1 주요 차단 시그널 SQLite blocked_signals 샘플링 저장 (PR #7용)
+  blocked_signal_sample_interval_sec: 60.0 # (종목, 차단키)당 최소 기록 간격 (초; 60초 TTL 중복 억제)
+  skip_after_hours_blocked_signals: true   # 정규장(09:00~15:30 KST) 외 비핵심 반복 차단 DB 적재 생략
 
 llm:
   thinking_level: "low"                  # 최신 google-genai thinking_level: minimal | low | medium | high | xhigh (thinking_budget 미사용)

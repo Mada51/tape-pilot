@@ -35,6 +35,9 @@ class DashboardStateStore:
             "market_data_source": market_data_source,
             "execution_backend": execution_backend,
             "ws_connected": False,
+            "ws_data_connected": False,
+            "ws_trade_connected": False,
+            "dual_client_active": False,
             "active_conditions": [],
             "using_fallback": False,
             "new_buys_paused": False,
@@ -45,6 +48,12 @@ class DashboardStateStore:
             "daily_pnl_pct": 0.0,
             "circuit_breaker_tripped": False,
             "daily_max_loss_pct": daily_max_loss_pct,
+            "market_regime": "NEUTRAL",
+            "market_regime_5m_pct": None,
+            "market_regime_day_pct": None,
+            "market_regime_source": "unknown",
+            "market_regime_index_value": 0.0,
+            "market_regime_is_stale": False,
             "updated_at": datetime.now(UTC).isoformat(),
         }
         self._watchlist: list[dict[str, Any]] = []

@@ -22,6 +22,7 @@ from tape_pilot.optimizer.evaluator import (
 from tape_pilot.optimizer.pr_creator import (
     CommandResult,
     PRCreationResult,
+    build_eod_report_payload,
     build_pr_body,
     create_tuning_pr,
     parse_github_owner_repo,
@@ -70,6 +71,7 @@ __all__ = [
     "ValidatedCandidate",
     "analyze_database",
     "apply_parameter_patch",
+    "build_eod_report_payload",
     "build_pr_body",
     "build_yaml_diff",
     "create_optimizer_proposer",

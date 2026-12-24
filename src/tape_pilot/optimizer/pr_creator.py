@@ -10,6 +10,7 @@ Safety guarantees:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -290,18 +291,155 @@ def render_eod_markdown_report(
     return "\n".join(lines)
 
 
+def build_eod_report_payload(
+    *,
+    report_id: str,
+    generated_at_kst: datetime,
+    diagnostic: DiagnosticReport,
+    proposal_summary: str,
+    proposer_model: str,
+    validated_candidates: list[ValidatedCandidate],
+    evaluation: EvaluationReport,
+    candidate_diffs: dict[str, str] | None = None,
+    winner_diff: str = "",
+    pr_result: PRCreationResult | None = None,
+) -> dict[str, Any]:
+    """Build structured JSON payload co-saved alongside `eod_YYYYMMDD_HHMM.md` for the web dashboard."""
+    diffs = candidate_diffs or {}
+    eval_by_name = {ev.name: ev for ev in evaluation.candidates}
+    verdict = "ACCEPTED" if evaluation.verdict == "CANDIDATE_SELECTED" else "NO_CHANGE"
+
+    candidates_payload: list[dict[str, Any]] = []
+    for vc in validated_candidates:
+        name = vc.candidate.name
+        ev = eval_by_name.get(name)
+        yaml_diff = diffs.get(name, "")
+        if not yaml_diff and name == evaluation.winner_name:
+            yaml_diff = winner_diff
+        candidates_payload.append(
+            {
+                "name": name,
+                "hypothesis": vc.candidate.hypothesis,
+                "expected_effect": vc.candidate.expected_effect,
+                "parameter_patch": dict(
+                    vc.normalized_patch if vc.normalized_patch else vc.candidate.parameter_patch
+                ),
+                "hard_bound_accepted": vc.accepted,
+                "hard_bound_rejection_reasons": list(vc.rejection_reasons),
+                "yaml_diff": yaml_diff,
+                "evaluated": ev is not None,
+                "train": ev.train.model_dump(mode="json") if ev is not None else None,
+                "val": ev.val.model_dump(mode="json") if ev is not None else None,
+                "regression_passed": ev.regression_passed if ev is not None else None,
+                "regression_detail": ev.regression_detail if ev is not None else "",
+                "passed_gate": ev.passed_gate if ev is not None else False,
+                "gate_reasons": list(ev.gate_reasons) if ev is not None else [],
+                "val_pnl_delta_krw": ev.val_pnl_delta_krw if ev is not None else None,
+                "train_pnl_delta_krw": ev.train_pnl_delta_krw if ev is not None else None,
+                "val_mdd_delta_pct": ev.val_mdd_delta_pct if ev is not None else None,
+                "is_winner": name == evaluation.winner_name,
+            }
+        )
+
+    pr_payload = (
+        pr_result.model_dump(mode="json")
+        if pr_result is not None
+        else {
+            "created": False,
+            "status": "dry_run",
+            "branch": None,
+            "pr_url": None,
+            "method": None,
+            "diff": winner_diff,
+            "detail": "",
+        }
+    )
+
+    return {
+        "schema_version": 1,
+        "report_id": report_id,
+        "generated_at": generated_at_kst.astimezone(_KST).isoformat(),
+        "verdict": verdict,
+        "raw_verdict": evaluation.verdict,
+        "verdict_reason": evaluation.verdict_reason,
+        "winner_name": evaluation.winner_name,
+        "proposer_model": proposer_model,
+        "proposal_summary": proposal_summary,
+        "pr": pr_payload,
+        "kpi": {
+            "trading_dates": list(diagnostic.trading_dates),
+            "db_path": diagnostic.db_path,
+            "total_trades": diagnostic.total_trades,
+            "win_count": diagnostic.win_count,
+            "loss_count": diagnostic.loss_count,
+            "win_rate_pct": diagnostic.win_rate_pct,
+            "gross_pnl_krw": diagnostic.gross_pnl_krw,
+            "net_pnl_krw": diagnostic.net_pnl_krw,
+            "total_cost_krw": diagnostic.total_cost_krw,
+            "gross_positive_net_negative_count": diagnostic.gross_positive_net_negative_count,
+            "avg_hold_seconds": diagnostic.avg_hold_seconds,
+            "profit_factor": diagnostic.profit_factor,
+            "max_drawdown_pct": diagnostic.max_drawdown_pct,
+            "max_drawdown_krw": diagnostic.max_drawdown_krw,
+            "total_decisions": diagnostic.total_decisions,
+            "approved_decisions": diagnostic.approved_decisions,
+            "fallback_count": diagnostic.fallback_count,
+            "avg_llm_latency_ms": diagnostic.avg_llm_latency_ms,
+            "blocked_signals_total": diagnostic.blocked_signals_total,
+        },
+        "breakdowns": {
+            "exit_reason": {k: v.model_dump(mode="json") for k, v in diagnostic.by_exit_reason.items()},
+            "trigger_type": {k: v.model_dump(mode="json") for k, v in diagnostic.by_trigger_type.items()},
+            "detection_source": {
+                k: v.model_dump(mode="json") for k, v in diagnostic.by_detection_source.items()
+            },
+            "market_regime": {
+                k: v.model_dump(mode="json") for k, v in diagnostic.by_market_regime.items()
+            },
+            "is_3m_uptrend": {
+                k: v.model_dump(mode="json") for k, v in diagnostic.by_3m_uptrend.items()
+            },
+            "program_delta_5m_krw": {
+                k: v.model_dump(mode="json") for k, v in diagnostic.by_program_delta_5m.items()
+            },
+        },
+        "top_loss_patterns": [lp.model_dump(mode="json") for lp in diagnostic.top_loss_patterns],
+        "top_blocked_signals": [bs.model_dump(mode="json") for bs in diagnostic.top_blocked_signals],
+        "split": evaluation.split.model_dump(mode="json"),
+        "ab_comparison": {
+            "baseline_regression_passed": evaluation.baseline_regression_passed,
+            "baseline_regression_detail": evaluation.baseline_regression_detail,
+            "baseline": {
+                "train": evaluation.baseline_train.model_dump(mode="json"),
+                "val": evaluation.baseline_val.model_dump(mode="json"),
+            },
+            "candidates": candidates_payload,
+        },
+        "winner_diff": winner_diff,
+    }
+
+
 def save_eod_report(
     markdown_text: str,
     *,
     report_dir: Path | str = Path("data/reports"),
     now_kst: datetime | None = None,
+    structured_payload: dict[str, Any] | None = None,
 ) -> Path:
-    """Write Markdown report to `data/reports/eod_YYYYMMDD_HHMM.md` and return its Path."""
+    """Write Markdown report (`eod_YYYYMMDD_HHMM.md`) and optional sibling JSON (`*.json`)."""
     ts = (now_kst or datetime.now(_KST)).astimezone(_KST)
     out_dir = Path(report_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"eod_{ts.strftime('%Y%m%d_%H%M')}.md"
     path.write_text(markdown_text, encoding="utf-8")
+    if structured_payload is not None:
+        payload = dict(structured_payload)
+        payload.setdefault("report_id", path.stem)
+        json_path = path.with_suffix(".json")
+        json_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     return path
 
 

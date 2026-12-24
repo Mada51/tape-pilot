@@ -31,6 +31,7 @@ from tape_pilot.config import (
     load_strategy_config,
 )
 from tape_pilot.dashboard.app import DashboardControls, create_dashboard_app
+from tape_pilot.dashboard.optimizer_runner import OptimizerJobManager
 from tape_pilot.dashboard.state import DashboardStateStore
 from tape_pilot.execution.broker import BaseBroker
 from tape_pilot.execution.kiwoom_broker import KiwoomBroker
@@ -52,11 +53,13 @@ from tape_pilot.market_data.regime import MarketRegimeTracker
 from tape_pilot.market_data.supply import ProgramSupplyCache
 from tape_pilot.models.decision import ActionType, OrderType
 from tape_pilot.models.market import (
+    CandleFeatures,
     ConditionEvent,
     FeatureSnapshot,
     MarketRegimeSnapshot,
     OrderbookSnapshot,
     ProgramSupplySnapshot,
+    SupplyStatus,
     TradeTick,
 )
 from tape_pilot.models.order import (
@@ -71,7 +74,7 @@ from tape_pilot.models.order import (
     PositionState,
 )
 from tape_pilot.models.symbol import normalize_symbol
-from tape_pilot.replay.feed import ReplayFeed
+from tape_pilot.replay.feed import ReplayFeed, is_regular_market_kst
 from tape_pilot.replay.scenarios import generate_default_replay_files
 from tape_pilot.risk.manager import RiskManager
 from tape_pilot.risk.position_monitor import PositionMonitor
@@ -362,6 +365,7 @@ class TradingOrchestrator:
         self._dashboard_app: Any = None
         self._dashboard_server: uvicorn.Server | None = None
         self._dashboard_task: asyncio.Task[None] | None = None
+        self._optimizer_manager: OptimizerJobManager | None = None
 
         self._stop_event = asyncio.Event()
         self._housekeeping_task: asyncio.Task[None] | None = None
@@ -926,7 +930,22 @@ class TradingOrchestrator:
                     panic_close_all=self.panic_close_all,
                     export_daily_csv=self.export_daily_csv,
                 )
-                self._dashboard_app = create_dashboard_app(self._dashboard_state, controls)
+                report_dir = Path("data/reports")
+                self._optimizer_manager = OptimizerJobManager(
+                    db_path=self._settings.sqlite_db_path,
+                    strategy_config_path=self._settings.strategy_config_path,
+                    replay_dir=Path("data/replays"),
+                    report_dir=report_dir,
+                )
+                self._dashboard_app = create_dashboard_app(
+                    self._dashboard_state,
+                    controls,
+                    db_path=self._settings.sqlite_db_path,
+                    report_dir=report_dir,
+                    optimizer_manager=self._optimizer_manager,
+                    basic_auth_username=self._settings.dashboard_username,
+                    basic_auth_password=self._settings.dashboard_password.get_secret_value(),
+                )
                 if self._dashboard_enabled:
                     await self._refresh_dashboard_state(emit=False)
             self._is_started = True
@@ -992,6 +1011,9 @@ class TradingOrchestrator:
             self._housekeeping_task = None
 
         await self._stop_dashboard_server()
+        if self._optimizer_manager is not None:
+            await self._close_bounded(self._optimizer_manager.shutdown())
+            self._optimizer_manager = None
 
         if self._condition_screener is not None:
             await self._close_bounded(self._condition_screener.stop())
@@ -1276,15 +1298,21 @@ class TradingOrchestrator:
         tel = self._strategy.telemetry
         if self._fast_eval or not tel.record_blocked_signals or self._repo is None:
             return
+        if tel.skip_after_hours_blocked_signals and not is_regular_market_kst(now):
+            return
         sym = normalize_symbol(snapshot.symbol)
         throttle_key = (sym, block_key)
+        ttl_sec = max(0.0, float(tel.blocked_signal_sample_interval_sec))
         last_ts = self._last_blocked_persisted_at.get(throttle_key)
-        if (
-            last_ts is not None
-            and tel.blocked_signal_sample_interval_sec > 0.0
-            and (now - last_ts).total_seconds() < tel.blocked_signal_sample_interval_sec
-        ):
+        if last_ts is not None and ttl_sec > 0.0 and (now - last_ts).total_seconds() < ttl_sec:
             return
+
+        if len(self._last_blocked_persisted_at) > 512 and ttl_sec > 0.0:
+            self._last_blocked_persisted_at = {
+                k: ts
+                for k, ts in self._last_blocked_persisted_at.items()
+                if (now - ts).total_seconds() < ttl_sec
+            }
 
         self._last_blocked_persisted_at[throttle_key] = now
         with suppress(Exception):
@@ -1732,6 +1760,19 @@ class TradingOrchestrator:
             return self._broker.pending_sell_symbols
         return set()
 
+    @staticmethod
+    def _format_candle_1m_summary(candles: CandleFeatures) -> str:
+        if candles.bars_1m_count <= 0 or (
+            candles.last_1m_body_pct is None and candles.last_1m_upper_wick_ratio is None
+        ):
+            return "웜업 중"
+        parts: list[str] = []
+        if candles.last_1m_body_pct is not None:
+            parts.append(f"몸통 {candles.last_1m_body_pct:+.2f}%")
+        if candles.last_1m_upper_wick_ratio is not None:
+            parts.append(f"윗꼬리 {candles.last_1m_upper_wick_ratio * 100:.0f}%")
+        return " · ".join(parts)
+
     async def _refresh_dashboard_state(self, *, emit: bool = True) -> None:
         if self._watchlist is None or self._market_data is None:
             return
@@ -1759,10 +1800,16 @@ class TradingOrchestrator:
             snap = self._market_data.get_snapshot(sym, now=now_ts)
             meta = self._watchlist.get_symbol_metadata(sym)
             if snap is not None:
+                c = snap.candles
+                sup = snap.program_supply
+                sup_available = (
+                    sup is not None and sup.status == SupplyStatus.AVAILABLE and not sup.is_stale
+                )
                 watchlist_rows.append(
                     {
                         "symbol": sym,
-                        "detection_source": snap.detection_source or (meta.detection_source if meta else ""),
+                        "detection_source": snap.detection_source
+                        or (meta.detection_source if meta else ""),
                         "detected_elapsed_sec": snap.detected_elapsed_sec,
                         "reentry_count": snap.reentry_count,
                         "last_price": snap.price_context.last_price,
@@ -1774,11 +1821,27 @@ class TradingOrchestrator:
                         "exec_strength_10s": snap.trade_flow.exec_strength_10s,
                         "tick_acceleration": snap.trade_flow.tick_acceleration,
                         "ticks_per_sec_10s": snap.trade_flow.ticks_per_sec_10s,
+                        "is_3m_uptrend": c.is_3m_uptrend,
+                        "trend_3m_label": c.trend_3m_label,
+                        "dist_from_3m_high_pct": c.dist_from_3m_high_pct,
+                        "last_1m_upper_wick_ratio": c.last_1m_upper_wick_ratio,
+                        "last_1m_body_pct": c.last_1m_body_pct,
+                        "candle_1m_summary": self._format_candle_1m_summary(c),
+                        "program_supply_status": (
+                            SupplyStatus.AVAILABLE.value if sup_available else SupplyStatus.UNKNOWN.value
+                        ),
+                        "program_net_buy_krw": sup.program_net_buy_krw if sup_available and sup else None,
+                        "non_arb_net_buy_krw": sup.non_arb_net_buy_krw if sup_available and sup else None,
+                        "program_delta_5m_krw": sup.program_delta_5m_krw if sup_available and sup else None,
                         "last_trigger_status": self._dashboard_state.get_trigger_status(sym),
                         "is_held": sym in held_set,
                     }
                 )
             else:
+                sup = self._supply_cache.get(sym, now=now_ts) if self._supply_cache is not None else None
+                sup_available = (
+                    sup is not None and sup.status == SupplyStatus.AVAILABLE and not sup.is_stale
+                )
                 watchlist_rows.append(
                     {
                         "symbol": sym,
@@ -1794,6 +1857,18 @@ class TradingOrchestrator:
                         "exec_strength_10s": 0.0,
                         "tick_acceleration": 0.0,
                         "ticks_per_sec_10s": 0.0,
+                        "is_3m_uptrend": None,
+                        "trend_3m_label": "NEUTRAL",
+                        "dist_from_3m_high_pct": None,
+                        "last_1m_upper_wick_ratio": None,
+                        "last_1m_body_pct": None,
+                        "candle_1m_summary": "웜업 중",
+                        "program_supply_status": (
+                            SupplyStatus.AVAILABLE.value if sup_available else SupplyStatus.UNKNOWN.value
+                        ),
+                        "program_net_buy_krw": sup.program_net_buy_krw if sup_available and sup else None,
+                        "non_arb_net_buy_krw": sup.non_arb_net_buy_krw if sup_available and sup else None,
+                        "program_delta_5m_krw": sup.program_delta_5m_krw if sup_available and sup else None,
                         "last_trigger_status": self._dashboard_state.get_trigger_status(sym),
                         "is_held": sym in held_set,
                     }
@@ -1844,20 +1919,32 @@ class TradingOrchestrator:
             if self._regime_tracker is not None
             else None
         )
+        ws_data_connected = bool(self._data_ws_client.is_connected) if self._data_ws_client is not None else False
+        dual_client_active = bool(
+            self._trade_ws_client is not None
+            and self._data_ws_client is not None
+            and self._trade_ws_client is not self._data_ws_client
+        )
+        if self._trade_ws_client is None:
+            ws_trade_connected = False
+        else:
+            ws_trade_connected = bool(self._trade_ws_client.is_connected)
+
         if self._data_ws_client is None:
             ws_connected = False
-        elif self._trade_ws_client is None or self._trade_ws_client is self._data_ws_client:
-            ws_connected = bool(self._data_ws_client.is_connected)
+        elif not dual_client_active:
+            ws_connected = ws_data_connected
         else:
-            ws_connected = bool(
-                self._data_ws_client.is_connected and self._trade_ws_client.is_connected
-            )
+            ws_connected = bool(ws_data_connected and ws_trade_connected)
 
         self._dashboard_state.update_runtime(
             status_patch={
                 "market_data_source": self._dashboard_data_source,
                 "execution_backend": self._dashboard_execution_backend,
                 "ws_connected": ws_connected,
+                "ws_data_connected": ws_data_connected,
+                "ws_trade_connected": ws_trade_connected,
+                "dual_client_active": dual_client_active,
                 "active_conditions": active_conditions,
                 "using_fallback": self._watchlist.using_fallback,
                 "new_buys_paused": self._new_buys_paused,
@@ -1871,6 +1958,12 @@ class TradingOrchestrator:
                 "market_regime_5m_pct": (
                     regime_snap.regime_5m_change_pct if regime_snap is not None else None
                 ),
+                "market_regime_day_pct": (
+                    regime_snap.regime_day_change_pct if regime_snap is not None else None
+                ),
+                "market_regime_source": regime_snap.source if regime_snap is not None else "unknown",
+                "market_regime_index_value": regime_snap.index_value if regime_snap is not None else 0.0,
+                "market_regime_is_stale": bool(regime_snap.is_stale) if regime_snap is not None else False,
             },
             watchlist=watchlist_rows,
             positions=position_cards,
