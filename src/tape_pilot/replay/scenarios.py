@@ -72,6 +72,8 @@ def _tick_record(
     change_pct: float = 4.2,
     cum_volume: int = 100_000,
 ) -> dict[str, Any]:
+    # Kiwoom 0B FID 14 is cumulative trading value in million KRW (백만원)
+    cum_value_million_krw = max(1, (cum_volume * price) // 1_000_000)
     return {
         "ts": ts.isoformat(),
         "type": "0B",
@@ -81,6 +83,7 @@ def _tick_record(
             "15": signed_vol,
             "12": f"+{change_pct:.2f}" if change_pct >= 0 else f"{change_pct:.2f}",
             "13": str(cum_volume),
+            "14": str(cum_value_million_krw),
         },
     }
 

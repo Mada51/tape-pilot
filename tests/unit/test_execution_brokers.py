@@ -354,3 +354,229 @@ async def test_replay_paper_broker_orderbook_fills_slippage_and_resting_limit() 
     assert lim_order.status == OrderStatus.FILLED
     assert matched[0].exec_price == 70_400
     assert "005930" not in broker.pending_buy_symbols
+
+
+@pytest.mark.asyncio
+async def test_kiwoom_broker_blocks_duplicate_sell_and_protects_closing_from_04_balance() -> None:
+    from tape_pilot.kiwoom.exceptions import KiwoomOrderError
+
+    strategy = StrategyConfig()
+    monitor = PositionMonitor(strategy)
+    monitor.open_position(symbol="005380", quantity=100, entry_avg_price=200_000.0)
+    sell_requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sell_requests
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(200, json={"return_code": 0, "token": "tok", "expires_in": 3600})
+        if request.headers["api-id"] == "kt10001":
+            sell_requests += 1
+            return httpx.Response(
+                200,
+                json={"return_code": 0, "ord_no": f"SELL-{sell_requests}", "dmst_stex_tp": "KRX"},
+            )
+        return httpx.Response(200, json={"return_code": 0})
+
+    async with httpx.AsyncClient(
+        base_url="https://mockapi.kiwoom.com",
+        transport=httpx.MockTransport(handler),
+    ) as http:
+        limiter = PriorityTokenBucketLimiter(rate_per_sec=100.0, capacity=20)
+        rest = KiwoomRESTClient(
+            base_url="https://mockapi.kiwoom.com",
+            auth=KiwoomAuthManager(base_url="https://mockapi.kiwoom.com", app_key="k", app_secret="s", http_client=http),
+            rate_limiter=limiter,
+            http_client=http,
+        )
+        broker = KiwoomBroker(strategy=strategy, rest_client=rest, position_monitor=monitor)
+
+        sell_intent = monitor.request_close("005380", expected_price=200_500, close_reason=CloseReason.LLM_SELL)
+        assert sell_intent is not None
+        first_order = await broker.submit_order(sell_intent)
+        assert first_order.kiwoom_ord_no == "SELL-1"
+        assert "005380" in broker.pending_sell_symbols
+        assert monitor.get("005380").state == PositionState.CLOSING  # type: ignore[union-attr]
+
+        # 1. Duplicate SELL while SELL-1 is active MUST be rejected without calling kt10001 or reverting CLOSING!
+        with pytest.raises(KiwoomOrderError, match="Duplicate SELL rejected"):
+            await broker.submit_order(
+                OrderIntent(
+                    symbol="005380",
+                    side=OrderSide.SELL,
+                    order_type=OrderType.MARKET,
+                    quantity=100,
+                    expected_price=200_500,
+                    close_reason=CloseReason.LLM_SELL,
+                )
+            )
+        assert sell_requests == 1
+        assert monitor.get("005380").state == PositionState.CLOSING  # type: ignore[union-attr]
+
+        # 2. Stale/intermediate WS 04 balance frame during CLOSING must NOT overwrite or delete the position
+        await broker.handle_balance_event(
+            BalanceEvent(symbol="A005380", quantity=0, avg_entry_price=200_000.0, current_price=200_500)
+        )
+        pos_after_04 = monitor.get("005380")
+        assert pos_after_04 is not None
+        assert pos_after_04.state == PositionState.CLOSING
+        assert pos_after_04.quantity == 100
+
+        await broker.close()
+        await limiter.close()
+
+
+@pytest.mark.asyncio
+async def test_kiwoom_broker_split_sell_fills_aggregate_into_single_closed_trade(tmp_path) -> None:
+    from tape_pilot.storage import Database, TradeRepository
+
+    strategy = StrategyConfig()
+    monitor = PositionMonitor(strategy)
+    db = Database(tmp_path / "split_fills.db")
+    await db.connect()
+    repo = TradeRepository(db)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(200, json={"return_code": 0, "token": "tok", "expires_in": 3600})
+        return httpx.Response(200, json={"return_code": 0, "ord_no": "SELL-SPLIT", "dmst_stex_tp": "KRX"})
+
+    try:
+        async with httpx.AsyncClient(
+            base_url="https://mockapi.kiwoom.com",
+            transport=httpx.MockTransport(handler),
+        ) as http:
+            limiter = PriorityTokenBucketLimiter(rate_per_sec=100.0, capacity=20)
+            rest = KiwoomRESTClient(
+                base_url="https://mockapi.kiwoom.com",
+                auth=KiwoomAuthManager(base_url="https://mockapi.kiwoom.com", app_key="k", app_secret="s", http_client=http),
+                rate_limiter=limiter,
+                http_client=http,
+            )
+            broker = KiwoomBroker(strategy=strategy, rest_client=rest, position_monitor=monitor)
+
+            closed_events: list[Position] = []
+            fill_events: list[FillEvent] = []
+
+            async def _on_fill(order: OrderRecord, fill: FillEvent) -> None:
+                await repo.record_fill_and_update_order(order, fill)
+                fill_events.append(fill)
+
+            async def _on_closed(pos: Position) -> None:
+                await repo.close_position(pos)
+                closed_events.append(pos)
+
+            broker.on_fill(_on_fill)
+            broker.on_position_closed(_on_closed)
+
+            # Open 100 shares @ 200,000 and persist position row
+            pos = monitor.open_position(
+                symbol="005380",
+                quantity=100,
+                entry_avg_price=200_000.0,
+                buy_fee_krw=3_000.0,
+                detection_source="condition:TAPE_EARLY_BREAK",
+            )
+            pos.position_id = await repo.open_position(pos)
+
+            sell_intent = monitor.request_close("005380", expected_price=201_000, close_reason=CloseReason.LLM_SELL)
+            assert sell_intent is not None
+            sell_order = await broker.submit_order(sell_intent)
+            await repo.upsert_order(sell_order)
+
+            # 3 split fills: 30 @ 201,000 (unfilled 70), 40 @ 200,800 (unfilled 30), 30 @ 200,500 (unfilled 0)
+            # Note: 2nd & 3rd frames simulate cumulative FID 911 (70, 100) to verify incremental normalization too!
+            await broker.handle_fill_event(
+                FillEvent(
+                    kiwoom_ord_no="SELL-SPLIT",
+                    symbol="A005380",
+                    side=OrderSide.SELL,
+                    order_qty=100,
+                    unfilled_qty=70,
+                    exec_price=201_000,
+                    exec_qty=30,
+                )
+            )
+            assert len(closed_events) == 0
+            assert monitor.get("005380") is not None
+            assert monitor.get("005380").quantity == 70  # type: ignore[union-attr]
+            assert monitor.get("005380").state == PositionState.CLOSING  # type: ignore[union-attr]
+
+            # Duplicate of 1st frame must be ignored completely
+            await broker.handle_fill_event(
+                FillEvent(
+                    kiwoom_ord_no="SELL-SPLIT",
+                    symbol="A005380",
+                    side=OrderSide.SELL,
+                    order_qty=100,
+                    unfilled_qty=70,
+                    exec_price=201_000,
+                    exec_qty=30,
+                )
+            )
+            assert len(fill_events) == 1
+            assert len(closed_events) == 0
+
+            # 2nd split fill (cumulative 70 -> incremental 40 @ 200,800)
+            await broker.handle_fill_event(
+                FillEvent(
+                    kiwoom_ord_no="SELL-SPLIT",
+                    symbol="A005380",
+                    side=OrderSide.SELL,
+                    order_qty=100,
+                    unfilled_qty=30,
+                    exec_price=200_800,
+                    exec_qty=70,
+                )
+            )
+            assert len(closed_events) == 0
+            assert monitor.get("005380").quantity == 30  # type: ignore[union-attr]
+
+            # 3rd final split fill (cumulative 100 -> incremental 30 @ 200,500)
+            await broker.handle_fill_event(
+                FillEvent(
+                    kiwoom_ord_no="SELL-SPLIT",
+                    symbol="A005380",
+                    side=OrderSide.SELL,
+                    order_qty=100,
+                    unfilled_qty=0,
+                    exec_price=200_500,
+                    exec_qty=100,
+                )
+            )
+            # Duplicate final frame after FILLED must be ignored
+            await broker.handle_fill_event(
+                FillEvent(
+                    kiwoom_ord_no="SELL-SPLIT",
+                    symbol="A005380",
+                    side=OrderSide.SELL,
+                    order_qty=100,
+                    unfilled_qty=0,
+                    exec_price=200_500,
+                    exec_qty=100,
+                )
+            )
+
+            assert len(fill_events) == 3
+            assert [f.exec_qty for f in fill_events] == [30, 40, 30]
+            assert len(closed_events) == 1
+            assert monitor.get("005380") is None
+            assert "005380" not in broker.pending_sell_symbols
+
+            # Weighted-average exit price: (30*201000 + 40*200800 + 30*200500) / 100 = 200,770.0
+            closed = closed_events[0]
+            assert closed.quantity == 100
+            assert closed.exit_price == pytest.approx(200_770.0)
+            assert closed.exit_reason == CloseReason.LLM_SELL
+
+            # SQLite summary MUST count exactly 1 completed trade (not 3!)
+            summary = await repo.get_daily_summary()
+            assert summary.trade_count == 1
+            rows = await repo.get_daily_journal_rows()
+            assert len(rows) == 1
+            assert int(rows[0]["qty"]) == 100
+            assert float(rows[0]["exit_price"]) == pytest.approx(200_770.0)
+
+            await broker.close()
+            await limiter.close()
+    finally:
+        await db.close()

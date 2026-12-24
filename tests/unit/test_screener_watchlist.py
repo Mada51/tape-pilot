@@ -233,11 +233,13 @@ async def test_ranking_screener_filters_and_hybrid_mode_merges() -> None:
             del kwargs
             return {
                 "return_code": 0,
+                # Kiwoom ka10032 trde_prica is in million-KRW units (e.g., 50000 = 500억 KRW)
                 "trde_prica_upper": [
-                    {"stk_cd": "A005930", "flu_rt": "+4.5", "trde_prica": "50000000000", "cntr_str": "140.0"},
-                    {"stk_cd": "A000660", "flu_rt": "+0.5", "trde_prica": "80000000000", "cntr_str": "150.0"},  # too low change_pct
-                    {"stk_cd": "A035420", "flu_rt": "+20.0", "trde_prica": "50000000000", "cntr_str": "150.0"},  # too high change_pct
-                    {"stk_cd": "A005380", "flu_rt": "+6.2", "trde_prica": "25000000000", "cntr_str": "125.0"},
+                    {"stk_cd": "A005930", "flu_rt": "+4.5", "trde_prica": "50000", "cntr_str": "140.0"},
+                    {"stk_cd": "A000660", "flu_rt": "+0.5", "trde_prica": "80000", "cntr_str": "150.0"},  # too low change_pct
+                    {"stk_cd": "A035420", "flu_rt": "+20.0", "trde_prica": "50000", "cntr_str": "150.0"},  # too high change_pct
+                    {"stk_cd": "A000270", "flu_rt": "+5.0", "trde_prica": "5000", "cntr_str": "135.0"},  # 50억 < 100억 min_trading_value_krw
+                    {"stk_cd": "A005380", "flu_rt": "+6.2", "trde_prica": "25000", "cntr_str": "125.0"},
                 ],
             }
 
@@ -250,6 +252,7 @@ async def test_ranking_screener_filters_and_hybrid_mode_merges() -> None:
         subscriber=sub,
         condition_screener=cond_screener,
         ranking_screener=ranking_screener,
+        trade_reentry_provider=lambda s: 2 if s == "005380" else 0,
     )
 
     # Inject one condition symbol (035720) with priority 1
@@ -262,10 +265,55 @@ async def test_ranking_screener_filters_and_hybrid_mode_merges() -> None:
         )
     )
     wl = await manager.refresh(now_kst=time(9, 15))
-    # Condition priority=1 comes first, followed by filtered ranking symbols (005930, 005380)
+    # Condition priority=1 comes first, followed by filtered ranking symbols (005930, 005380); 000270 (50억) filtered out
     assert wl[0] == "035720"
     assert set(wl) == {"035720", "005930", "005380"}
+    assert "000270" not in wl
     assert manager.using_fallback is False
+
+    # Trade reentry provider enriches WatchlistMetadata.reentry_count
+    # Score = (25B / 1B) + (6.2 * 2.0) + ((125.0 - 100.0) * 0.2) = 42.4
+    meta_5380 = manager.get_symbol_metadata("005380")
+    assert meta_5380 is not None
+    assert meta_5380.reentry_count == 2
+    assert meta_5380.score == pytest.approx(42.4)
+
+
+@pytest.mark.asyncio
+async def test_fallback_marks_symbol_as_fallback_even_after_prior_inactive_condition() -> None:
+    cfg = ScreenerConfig(
+        mode=ScreenerMode.CONDITION,
+        max_watchlist_size=3,
+        fallback_watchlist=["005380"],
+    )
+    sub = _RecordingSubscriber()
+    cond_screener = ConditionSearchScreener(cfg)
+    manager = WatchlistManager(cfg, subscriber=sub, condition_screener=cond_screener)
+
+    # 005380 enters condition then exits condition
+    await cond_screener.handle_condition_event(
+        ConditionEvent(
+            symbol="005380",
+            condition_name="TAPE_EARLY_BREAK",
+            seq="0",
+            action=ConditionAction.INSERT,
+        )
+    )
+    await cond_screener.handle_condition_event(
+        ConditionEvent(
+            symbol="005380",
+            condition_name="TAPE_EARLY_BREAK",
+            seq="0",
+            action=ConditionAction.DELETE,
+        )
+    )
+    # Candidate pool is now empty -> fallback activates for 005380
+    wl = await manager.reconcile([], allow_fallback=True)
+    assert wl == ["005380"]
+    assert manager.using_fallback is True
+    meta = manager.get_symbol_metadata("005380")
+    assert meta is not None
+    assert meta.detection_source == "fallback"
 
 
 @pytest.mark.asyncio

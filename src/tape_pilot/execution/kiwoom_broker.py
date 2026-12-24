@@ -12,7 +12,7 @@ from typing import Any
 
 from tape_pilot.config import StrategyConfig
 from tape_pilot.execution.broker import BaseBroker, FillCallback, PositionClosedCallback
-from tape_pilot.kiwoom.exceptions import UnsupportedExchangeError
+from tape_pilot.kiwoom.exceptions import KiwoomOrderError, UnsupportedExchangeError
 from tape_pilot.kiwoom.rest_client import KiwoomRESTClient
 from tape_pilot.kiwoom.schemas import (
     parse_padded_float,
@@ -31,6 +31,7 @@ from tape_pilot.models.order import (
     OrderSide,
     OrderStatus,
     Position,
+    PositionState,
     compute_slippage_bps,
 )
 from tape_pilot.models.symbol import normalize_symbol
@@ -103,6 +104,14 @@ class KiwoomBroker(BaseBroker):
             if o.side == OrderSide.BUY and o.status in _ACTIVE_ORDER_STATUSES
         }
 
+    @property
+    def pending_sell_symbols(self) -> set[str]:
+        return {
+            o.symbol
+            for o in self._orders.values()
+            if o.side == OrderSide.SELL and o.status in _ACTIVE_ORDER_STATUSES
+        }
+
     def get_order(self, order_id: str) -> OrderRecord | None:
         return self._orders.get(order_id)
 
@@ -171,13 +180,19 @@ class KiwoomBroker(BaseBroker):
                 f"KiwoomBroker requires KRX exchange only, got {intent.exchange}"
             )
 
+        norm_sym = normalize_symbol(intent.symbol)
+        if intent.side == OrderSide.SELL and norm_sym in self.pending_sell_symbols:
+            raise KiwoomOrderError(
+                f"[{norm_sym}] Duplicate SELL rejected while pending sell order is already active"
+            )
+
         now = datetime.now(UTC)
         order_id = f"ord_{uuid.uuid4().hex[:12]}"
         req_price = intent.limit_price if intent.order_type == OrderType.LIMIT else 0
         record = OrderRecord(
             order_id=order_id,
             decision_id=intent.decision_id,
-            symbol=normalize_symbol(intent.symbol),
+            symbol=norm_sym,
             side=intent.side,
             order_type=intent.order_type,
             req_price=req_price,
@@ -215,7 +230,7 @@ class KiwoomBroker(BaseBroker):
         except Exception:
             record.status = OrderStatus.REJECTED
             record.updated_at = datetime.now(UTC)
-            if record.side == OrderSide.SELL:
+            if record.side == OrderSide.SELL and record.symbol not in self.pending_sell_symbols:
                 self._position_monitor.revert_closing(record.symbol)
             raise
 
@@ -280,11 +295,12 @@ class KiwoomBroker(BaseBroker):
 
         record.status = OrderStatus.CANCELLED
         record.updated_at = datetime.now(UTC)
-        if record.side == OrderSide.SELL and record.filled_qty < record.req_qty:
-            if record.filled_qty > 0:
-                self._position_monitor.reduce_position_on_partial_sell(
-                    record.symbol, record.filled_qty
-                )
+        if (
+            record.side == OrderSide.SELL
+            and record.filled_qty < record.req_qty
+            and record.symbol not in self.pending_sell_symbols
+        ):
+            # PositionMonitor.apply_sell_fill already decremented remaining quantity on any partial fills
             self._position_monitor.revert_closing(record.symbol)
         return record
 
@@ -332,18 +348,22 @@ class KiwoomBroker(BaseBroker):
                     else OrderStatus.CANCELLED
                 )
                 record.updated_at = fill.timestamp
-                if record.side == OrderSide.SELL and record.filled_qty < record.req_qty:
+                if (
+                    record.side == OrderSide.SELL
+                    and record.filled_qty < record.req_qty
+                    and symbol not in self.pending_sell_symbols
+                ):
                     self._position_monitor.revert_closing(symbol)
             return
 
-        exec_cfg = self._strategy.execution
-        fee_rate = exec_cfg.buy_fee_rate if fill.side == OrderSide.BUY else exec_cfg.sell_fee_rate
-        fee_krw = round(fill.exec_price * fill.exec_qty * fee_rate, 2)
-        tax_krw = (
-            round(fill.exec_price * fill.exec_qty * exec_cfg.sell_tax_rate, 2)
-            if fill.side == OrderSide.SELL
-            else 0.0
-        )
+        # Ignore duplicate/late 00 frames for orders already marked FILLED
+        if record is not None and record.status == OrderStatus.FILLED:
+            logger.debug(
+                "[%s] Ignoring duplicate WS 00 fill frame for already-FILLED order %s",
+                symbol,
+                record.order_id,
+            )
+            return
 
         if record is None:
             order_id = f"ext_{fill.kiwoom_ord_no}"
@@ -364,11 +384,43 @@ class KiwoomBroker(BaseBroker):
             self._broker_to_internal[fill.kiwoom_ord_no] = order_id
             self._order_costs[order_id] = (0.0, 0.0)
 
+        # Normalize incremental fill quantity safely whether WS 00 sent unit qty (FID 915) or cumulative qty (FID 911)
+        inc_qty = fill.exec_qty
+        if fill.order_qty > 0 and 0 <= fill.unfilled_qty <= fill.order_qty:
+            expected_cum = fill.order_qty - fill.unfilled_qty
+            if expected_cum > 0:
+                if expected_cum <= record.filled_qty:
+                    logger.debug(
+                        "[%s] Ignoring duplicate/stale WS 00 frame (expected_cum=%d <= filled=%d)",
+                        symbol,
+                        expected_cum,
+                        record.filled_qty,
+                    )
+                    return
+                if fill.exec_qty == expected_cum and record.filled_qty > 0:
+                    inc_qty = expected_cum - record.filled_qty
+
+        remaining_order_qty = max(0, record.req_qty - record.filled_qty)
+        if remaining_order_qty <= 0:
+            return
+        inc_qty = min(inc_qty, remaining_order_qty)
+        if inc_qty <= 0:
+            return
+
+        exec_cfg = self._strategy.execution
+        fee_rate = exec_cfg.buy_fee_rate if fill.side == OrderSide.BUY else exec_cfg.sell_fee_rate
+        fee_krw = round(fill.exec_price * inc_qty * fee_rate, 2)
+        tax_krw = (
+            round(fill.exec_price * inc_qty * exec_cfg.sell_tax_rate, 2)
+            if fill.side == OrderSide.SELL
+            else 0.0
+        )
+
         # Accumulate exact partial fill quantity & weighted average fill price
         prev_qty = record.filled_qty
-        new_qty = prev_qty + fill.exec_qty
+        new_qty = prev_qty + inc_qty
         record.avg_fill_price = round(
-            ((record.avg_fill_price * prev_qty) + (fill.exec_price * fill.exec_qty)) / new_qty,
+            ((record.avg_fill_price * prev_qty) + (fill.exec_price * inc_qty)) / new_qty,
             4,
         )
         record.filled_qty = new_qty
@@ -391,6 +443,7 @@ class KiwoomBroker(BaseBroker):
             update={
                 "order_id": record.order_id,
                 "symbol": symbol,
+                "exec_qty": inc_qty,
                 "expected_price": expected_px,
                 "slippage_bps": compute_slippage_bps(fill.side, expected_px, fill.exec_price),
                 "fee_krw": fee_krw,
@@ -398,12 +451,12 @@ class KiwoomBroker(BaseBroker):
             }
         )
 
-        # Sync PositionMonitor
+        # Sync PositionMonitor (split SELL fills close ONLY when position remaining_qty == 0)
         closed_pos: Position | None = None
         if record.side == OrderSide.BUY:
             self._position_monitor.open_position(
                 symbol=symbol,
-                quantity=fill.exec_qty,
+                quantity=inc_qty,
                 entry_avg_price=float(fill.exec_price),
                 take_profit_pct=record.take_profit_pct,
                 stop_loss_pct=record.stop_loss_pct,
@@ -411,13 +464,14 @@ class KiwoomBroker(BaseBroker):
                 buy_fee_krw=fee_krw,
                 opened_at=fill.timestamp,
             )
-        elif is_fully_filled:
-            closed_pos = self._position_monitor.mark_closed(
+        else:
+            closed_pos = self._position_monitor.apply_sell_fill(
                 symbol,
-                exit_price=record.avg_fill_price,
+                exec_qty=inc_qty,
+                exec_price=float(fill.exec_price),
                 exit_reason=record.close_reason,
-                sell_fee_krw=cum_fee,
-                sell_tax_krw=cum_tax,
+                sell_fee_krw=fee_krw,
+                sell_tax_krw=tax_krw,
                 closed_at=fill.timestamp,
             )
             if closed_pos is not None and closed_pos.realized_pnl_krw is not None:
@@ -432,8 +486,18 @@ class KiwoomBroker(BaseBroker):
                 await ccb(closed_pos)
 
     async def handle_balance_event(self, balance: BalanceEvent) -> None:
-        """Synchronize WS `04` (잔고) event into PositionMonitor."""
+        """Synchronize WS `04` (잔고) event into PositionMonitor unless SELL/CLOSING is active."""
         symbol = normalize_symbol(balance.symbol)
+        existing = self._position_monitor.get(symbol)
+        if symbol in self.pending_sell_symbols or (
+            existing is not None and existing.state == PositionState.CLOSING
+        ):
+            logger.debug(
+                "[%s] Ignoring WS 04 balance update (qty=%d) while SELL/CLOSING is in progress",
+                symbol,
+                balance.quantity,
+            )
+            return
         self._position_monitor.sync_from_balance(
             symbol=symbol,
             quantity=balance.quantity,

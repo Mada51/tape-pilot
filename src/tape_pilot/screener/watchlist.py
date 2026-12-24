@@ -40,12 +40,14 @@ class WatchlistManager:
         condition_screener: ConditionSearchScreener | None = None,
         ranking_screener: RankingRestScreener | None = None,
         held_symbols_provider: Callable[[], set[str]] | None = None,
+        trade_reentry_provider: Callable[[str], int] | None = None,
     ) -> None:
         self._config = config
         self._subscriber = subscriber
         self._condition_screener = condition_screener
         self._ranking_screener = ranking_screener
         self._held_symbols_provider = held_symbols_provider
+        self._trade_reentry_provider = trade_reentry_provider
 
         self._held_symbols: set[str] = set()
         self._active_watchlist: list[str] = []
@@ -87,11 +89,41 @@ class WatchlistManager:
     def get_symbol_metadata(self, symbol: str) -> WatchlistMetadata | None:
         """Return latest intraday metadata (`detection_source`, `first_detected_at`, `reentry_count`)."""
         norm = normalize_symbol(symbol)
-        if self._condition_screener is not None:
-            cond_meta = self._condition_screener.get_symbol_metadata(norm)
-            if cond_meta is not None:
-                return cond_meta
-        return self._metadata.get(norm)
+        meta = self._metadata.get(norm)
+        cond_meta = (
+            self._condition_screener.get_symbol_metadata(norm)
+            if self._condition_screener is not None
+            else None
+        )
+
+        chosen: WatchlistMetadata | None
+        if meta is not None and meta.detection_source == "fallback":
+            # Never mask an active fallback symbol with stale inactive condition metadata
+            chosen = meta
+        elif cond_meta is not None and (
+            cond_meta.is_active_in_source or meta is None
+        ):
+            chosen = cond_meta
+        else:
+            chosen = meta or cond_meta
+
+        if chosen is None:
+            return None
+
+        if self._trade_reentry_provider is not None:
+            trade_reentry = max(0, int(self._trade_reentry_provider(norm)))
+            if trade_reentry > chosen.reentry_count:
+                return WatchlistMetadata(
+                    symbol=chosen.symbol,
+                    detection_source=chosen.detection_source,
+                    first_detected_at=chosen.first_detected_at,
+                    last_detected_at=chosen.last_detected_at,
+                    reentry_count=trade_reentry,
+                    priority=chosen.priority,
+                    score=chosen.score,
+                    is_active_in_source=chosen.is_active_in_source,
+                )
+        return chosen
 
     async def _on_condition_change(self, event: ConditionEvent) -> None:
         """React immediately when a real-time condition event (SNAPSHOT/I/D) arrives."""
@@ -209,17 +241,22 @@ class WatchlistManager:
                     if norm and norm not in target_set:
                         target_symbols.append(norm)
                         target_set.add(norm)
-                        if norm not in self._metadata:
-                            self._metadata[norm] = WatchlistMetadata(
-                                symbol=norm,
-                                detection_source="fallback",
-                                first_detected_at=now_ts,
-                                last_detected_at=now_ts,
-                                reentry_count=0,
-                                priority=99,
-                                score=0.0,
-                                is_active_in_source=True,
-                            )
+                        prev_meta = self._metadata.get(norm)
+                        first_ts = (
+                            prev_meta.first_detected_at
+                            if prev_meta is not None and prev_meta.detection_source == "fallback"
+                            else now_ts
+                        )
+                        self._metadata[norm] = WatchlistMetadata(
+                            symbol=norm,
+                            detection_source="fallback",
+                            first_detected_at=first_ts,
+                            last_detected_at=now_ts,
+                            reentry_count=prev_meta.reentry_count if prev_meta is not None else 0,
+                            priority=99,
+                            score=0.0,
+                            is_active_in_source=True,
+                        )
             else:
                 self._using_fallback = False
 

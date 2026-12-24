@@ -243,3 +243,167 @@ def test_cli_arg_parser_flags() -> None:
     assert args_fast.mode == "paper"
     assert args_fast.speed == pytest.approx(10.0)
     assert args_fast.dashboard is True
+
+
+@pytest.mark.asyncio
+async def test_fallback_watchlist_monitors_live_ticks_without_buying_e2e(tmp_path: Path) -> None:
+    """When fallback_watchlist is active and allow_fallback_trading=False, ticks update features/dashboard with 0 buys."""
+    replay_file = tmp_path / "empty.jsonl"
+    replay_file.write_text("", encoding="utf-8")
+    mock_llm = MockLLMClient()
+    orch = _make_orchestrator(tmp_path, replay_path=replay_file, llm_provider=mock_llm)
+    await orch.setup()
+    try:
+        # Activate fallback watchlist with 005380
+        wl = await orch.watchlist.reconcile([], allow_fallback=True)
+        assert orch.watchlist.using_fallback is True
+        assert "005380" in wl
+        meta = orch.watchlist.get_symbol_metadata("005380")
+        assert meta is not None and meta.detection_source == "fallback"
+
+        t0 = datetime(2026, 12, 23, 9, 10, 0, tzinfo=_KST)
+        # Send strong breakout orderbook + 25 buy ticks over 8 seconds (500 KRW = 1 tick above 200,000 KRW)
+        await orch.handle_orderbook(
+            OrderbookSnapshot(
+                symbol="005380",
+                bids=[OrderbookLevel(price=200_500, quantity=3_000)],
+                asks=[OrderbookLevel(price=201_000, quantity=5_000)],
+                timestamp=t0,
+            )
+        )
+        for i in range(25):
+            ts = t0 + timedelta(milliseconds=350 * i)
+            await orch.handle_trade(
+                TradeTick(
+                    symbol="005380",
+                    price=201_000 + (500 if i >= 15 else 0),
+                    volume=50,
+                    direction=TradeDirection.BUY,
+                    exec_strength=180.0,
+                    timestamp=ts,
+                )
+            )
+
+        # MarketDataEngine captured live snapshot cleanly, yet 0 LLM calls and 0 positions opened!
+        snap = orch.market_data.get_snapshot("005380", now=t0 + timedelta(seconds=9))
+        assert snap is not None
+        assert snap.detection_source == "fallback"
+        assert snap.price_context.last_price == 201_500
+        assert mock_llm.call_count == 0
+        assert orch.position_monitor.positions == {}
+        summary = await orch.repository.get_daily_summary()
+        assert summary.trade_count == 0
+    finally:
+        await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_post_exit_cooldown_reentry_count_and_max_reentries_e2e(tmp_path: Path) -> None:
+    """After exit, 180s post-exit cooldown blocks rapid re-buys; re-entries increment reentry_count up to max=2."""
+    import json
+
+    replay_file = tmp_path / "empty.jsonl"
+    replay_file.write_text("", encoding="utf-8")
+    mock_llm = MockLLMClient()
+    orch = _make_orchestrator(tmp_path, replay_path=replay_file, llm_provider=mock_llm)
+    await orch.setup()
+    try:
+        t_base = datetime(2026, 12, 23, 9, 10, 0, tzinfo=_KST)
+        await orch.handle_condition(
+            ConditionEvent(
+                symbol="A005380",
+                condition_name="TAPE_EARLY_BREAK",
+                seq="101",
+                action=ConditionAction.INSERT,
+                timestamp=t_base,
+            )
+        )
+
+        async def _drive_breakout_and_hard_sl(start_ts: datetime, base_px: int) -> None:
+            # First seed VWAP slightly below breakout price with low-volume ticks, then break higher (+0.75% above VWAP)
+            low_px = base_px - 1_500
+            await orch.handle_orderbook(
+                OrderbookSnapshot(
+                    symbol="005380",
+                    bids=[OrderbookLevel(price=base_px - 500, quantity=4_000)],
+                    asks=[OrderbookLevel(price=base_px, quantity=5_000)],
+                    timestamp=start_ts,
+                )
+            )
+            # 24 buy ticks across 7.2s -> satisfies warmup (>=5s), tps (>=2.0), buy_ratio (>=0.65), vwap_gap (0.4~1.5%)
+            for i in range(24):
+                ts = start_ts + timedelta(milliseconds=300 * i)
+                px = low_px if i < 12 else base_px
+                vol = 60 if i < 12 else 20
+                await orch.handle_trade(
+                    TradeTick(
+                        symbol="005380",
+                        price=px,
+                        volume=vol,
+                        direction=TradeDirection.BUY,
+                        exec_strength=175.0,
+                        timestamp=ts,
+                    )
+                )
+            # If a position opened, hit HARD_SL (-1.5%) immediately via 0ms PositionMonitor
+            if orch.position_monitor.get("005380") is not None:
+                sl_ts = start_ts + timedelta(seconds=9)
+                sl_px = base_px - 3_000
+                await orch.handle_orderbook(
+                    OrderbookSnapshot(
+                        symbol="005380",
+                        bids=[OrderbookLevel(price=sl_px, quantity=3_000)],
+                        asks=[OrderbookLevel(price=sl_px + 500, quantity=5_000)],
+                        timestamp=sl_ts,
+                    )
+                )
+                await orch.handle_trade(
+                    TradeTick(
+                        symbol="005380",
+                        price=sl_px,
+                        volume=60,
+                        direction=TradeDirection.SELL,
+                        exec_strength=90.0,
+                        timestamp=sl_ts,
+                    )
+                )
+
+        # Trade 1 (initial entry, reentry=0) -> opens & exits at t_base + 9s
+        await _drive_breakout_and_hard_sl(t_base, 202_500)
+        assert mock_llm.call_count == 1
+        assert orch.position_monitor.get("005380") is None
+        meta_after_1 = orch.watchlist.get_symbol_metadata("005380")
+        assert meta_after_1 is not None and meta_after_1.reentry_count == 1
+
+        # Attempt inside 180s post-exit cooldown (only +40s after exit) -> BLOCKED, no LLM call!
+        await _drive_breakout_and_hard_sl(t_base + timedelta(seconds=49), 203_000)
+        assert mock_llm.call_count == 1
+
+        # Trade 2 (re-entry #1, +200s after exit) -> allowed with reentry=1 in LLM payload!
+        await _drive_breakout_and_hard_sl(t_base + timedelta(seconds=210), 204_000)
+        assert mock_llm.call_count == 2
+        assert orch.position_monitor.get("005380") is None
+        meta_after_2 = orch.watchlist.get_symbol_metadata("005380")
+        assert meta_after_2 is not None and meta_after_2.reentry_count == 2
+
+        # Trade 3 (re-entry #2, +200s after 2nd exit) -> allowed with reentry=2 in LLM payload!
+        await _drive_breakout_and_hard_sl(t_base + timedelta(seconds=420), 205_500)
+        assert mock_llm.call_count == 3
+        assert orch.position_monitor.get("005380") is None
+
+        # Trade 4 (+200s after 3rd exit) -> BLOCKED by max_reentries_per_symbol=2!
+        await _drive_breakout_and_hard_sl(t_base + timedelta(seconds=630), 207_000)
+        assert mock_llm.call_count == 3
+
+        # Verify persisted LLM payloads recorded reentry = 0, 1, 2 in chronological order
+        cursor = await orch.repository._db.connection.execute(
+            "SELECT input_snapshot_json FROM llm_decisions WHERE symbol = '005380' ORDER BY id ASC"
+        )
+        rows = await cursor.fetchall()
+        reentries_logged = [json.loads(r["input_snapshot_json"])["reentry"] for r in rows]
+        assert reentries_logged == [0, 1, 2]
+        summary = await orch.repository.get_daily_summary()
+        assert summary.trade_count == 3
+    finally:
+        await orch.shutdown()
+

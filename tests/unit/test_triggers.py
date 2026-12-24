@@ -13,13 +13,14 @@ from tape_pilot.models.market import (
     PriceContextFeatures,
     TradeFlowFeatures,
 )
-from tape_pilot.models.order import Position
+from tape_pilot.models.order import Position, PositionState
 
 
 def _make_snapshot(
     *,
     symbol: str = "005930",
     ts: datetime,
+    last_price: int = 71_300,
     bid_ask_ratio_5: float = 0.85,
     bid_total_3: int = 10_000,
     spread_ticks: int = 1,
@@ -33,14 +34,16 @@ def _make_snapshot(
     vwap_deviation_pct: float = 1.2,
     from_high_1m_pct: float = -0.1,
     breakout_1m_high: bool = True,
+    detection_source: str = "condition:TAPE_EARLY_BREAK",
     detected_elapsed_sec: float = 20.0,
+    reentry_count: int = 0,
 ) -> FeatureSnapshot:
     return FeatureSnapshot(
         symbol=symbol,
         timestamp=ts,
         orderbook=OrderbookFeatures(
-            best_bid=71_200,
-            best_ask=71_300,
+            best_bid=last_price - 100,
+            best_ask=last_price,
             bid_total_3=bid_total_3,
             ask_total_3=12_000,
             bid_total_5=15_000,
@@ -64,19 +67,19 @@ def _make_snapshot(
             window_span_sec=window_span_sec,
         ),
         price_context=PriceContextFeatures(
-            last_price=71_300,
+            last_price=last_price,
             vwap=70_450.0,
             vwap_deviation_pct=vwap_deviation_pct,
-            high_1m=71_300,
+            high_1m=max(last_price, 71_300),
             low_1m=70_800,
-            day_high=71_300,
+            day_high=max(last_price, 71_300),
             from_high_1m_pct=from_high_1m_pct,
             from_day_high_pct=0.0,
             breakout_1m_high=breakout_1m_high,
         ),
-        detection_source="condition:TAPE_EARLY_BREAK",
+        detection_source=detection_source,
         detected_elapsed_sec=detected_elapsed_sec,
-        reentry_count=0,
+        reentry_count=reentry_count,
     )
 
 
@@ -193,54 +196,259 @@ def test_held_position_urgent_sell_bomb_vwap_bid_drop_and_periodic_review() -> N
         opened_at=t0,
     )
 
-    # Normal healthy tick at t0 + 10s (< 20s periodic interval) -> no trigger, seeds prev_bid_total_3 = 10,000
-    r_ok = engine.evaluate(
-        _make_snapshot(ts=t0 + timedelta(seconds=10), bid_total_3=10_000),
+    # During min_hold_sec_for_llm_exit (20s), urgent sell / VWAP / bid drop are all suppressed
+    r_grace = engine.evaluate(
+        _make_snapshot(
+            ts=t0 + timedelta(seconds=10),
+            last_price=70_800,
+            buy_vol_ratio_10s=0.20,
+            ticks_per_sec_10s=3.5,
+            vwap_deviation_pct=-0.3,
+            bid_total_3=10_000,
+        ),
         position=pos,
         now=t0 + timedelta(seconds=10),
     )
-    assert r_ok.triggered is False
+    assert r_grace.triggered is False
+    assert "min_hold_grace" in (r_grace.block_reason or "")
 
-    # Urgent 1: sell bomb (buy_vol_ratio_10s = 0.30 <= 0.35) at t0 + 12s -> fires immediately!
+    # After 20s grace (t0 + 22s): sell bomb (buy_ratio <= 0.35, tps >= 2.0, in loss at 70,800) -> fires!
     r_sell = engine.evaluate(
-        _make_snapshot(ts=t0 + timedelta(seconds=12), buy_vol_ratio_10s=0.30, bid_total_3=9_000),
+        _make_snapshot(
+            ts=t0 + timedelta(seconds=22),
+            last_price=70_800,
+            buy_vol_ratio_10s=0.30,
+            ticks_per_sec_10s=2.5,
+            bid_total_3=9_000,
+        ),
         position=pos,
-        now=t0 + timedelta(seconds=12),
+        now=t0 + timedelta(seconds=22),
     )
     assert r_sell.triggered is True
     assert r_sell.event is not None and r_sell.event.trigger_type == TriggerType.POSITION_SELL_SURGE
 
-    # Within 5s urgent debounce (t0 + 14s) -> suppressed
+    # Within 5s urgent debounce (t0 + 24s) -> suppressed
     r_deb = engine.evaluate(
-        _make_snapshot(ts=t0 + timedelta(seconds=14), buy_vol_ratio_10s=0.25, bid_total_3=9_000),
+        _make_snapshot(
+            ts=t0 + timedelta(seconds=24),
+            last_price=70_800,
+            buy_vol_ratio_10s=0.25,
+            ticks_per_sec_10s=3.0,
+            bid_total_3=9_000,
+        ),
         position=pos,
-        now=t0 + timedelta(seconds=14),
+        now=t0 + timedelta(seconds=24),
     )
     assert r_deb.triggered is False and "urgent_debounce" in (r_deb.block_reason or "")
 
-    # Urgent 2: after 5s debounce (t0 + 18s), top-3 bid drops >= 50% (9,000 -> 4,000 = -55.6%) -> fires POSITION_BID_DROP
+    # Urgent 2: after 5s debounce (t0 + 28s), top-3 bid drops >= 50% (9,000 -> 4,000 = -55.6%) -> fires POSITION_BID_DROP
     r_bid = engine.evaluate(
-        _make_snapshot(ts=t0 + timedelta(seconds=18), buy_vol_ratio_10s=0.50, bid_total_3=4_000),
+        _make_snapshot(
+            ts=t0 + timedelta(seconds=28),
+            last_price=71_100,
+            buy_vol_ratio_10s=0.50,
+            bid_total_3=4_000,
+        ),
         position=pos,
-        now=t0 + timedelta(seconds=18),
+        now=t0 + timedelta(seconds=28),
     )
     assert r_bid.triggered is True
     assert r_bid.event is not None and r_bid.event.trigger_type == TriggerType.POSITION_BID_DROP
 
-    # Urgent 3: VWAP breakdown after 5s debounce (t0 + 24s) -> fires POSITION_VWAP_BREAK
+    # Urgent 3: VWAP breakdown after 5s debounce (t0 + 34s) -> fires POSITION_VWAP_BREAK
     r_vwap = engine.evaluate(
-        _make_snapshot(ts=t0 + timedelta(seconds=24), buy_vol_ratio_10s=0.50, vwap_deviation_pct=-0.15, bid_total_3=4_000),
+        _make_snapshot(
+            ts=t0 + timedelta(seconds=34),
+            last_price=70_400,
+            buy_vol_ratio_10s=0.50,
+            vwap_deviation_pct=-0.15,
+            bid_total_3=4_000,
+        ),
         position=pos,
-        now=t0 + timedelta(seconds=24),
+        now=t0 + timedelta(seconds=34),
     )
     assert r_vwap.triggered is True
     assert r_vwap.event is not None and r_vwap.event.trigger_type == TriggerType.POSITION_VWAP_BREAK
 
-    # Periodic review 20s after last review (t0 + 45s) on healthy tick -> fires POSITION_PERIODIC
+    # Periodic review 20s after last review (t0 + 55s) on healthy tick -> fires POSITION_PERIODIC
     r_per = engine.evaluate(
-        _make_snapshot(ts=t0 + timedelta(seconds=45), buy_vol_ratio_10s=0.55, vwap_deviation_pct=0.8, bid_total_3=4_500),
+        _make_snapshot(
+            ts=t0 + timedelta(seconds=55),
+            last_price=71_300,
+            buy_vol_ratio_10s=0.55,
+            vwap_deviation_pct=0.8,
+            bid_total_3=4_500,
+        ),
         position=pos,
-        now=t0 + timedelta(seconds=45),
+        now=t0 + timedelta(seconds=55),
     )
     assert r_per.triggered is True
     assert r_per.event is not None and r_per.event.trigger_type == TriggerType.POSITION_PERIODIC
+
+
+def test_position_sell_surge_requires_tps_and_loss_or_peak_drawdown() -> None:
+    t0 = datetime(2026, 12, 23, 0, 10, 0, tzinfo=UTC)
+    strategy = StrategyConfig(preset=PersonalityPreset.AGGRESSIVE)
+    strategy.triggers.position_review_interval_seconds = 60  # isolate urgent sell check
+    engine = TriggerEngine(strategy)
+    engine.register_symbol("005930", subscribed_at=t0)
+
+    pos = Position(
+        symbol="005930",
+        quantity=10,
+        entry_avg_price=71_000.0,
+        take_profit_pct=1.5,
+        stop_loss_pct=0.8,
+        trailing_stop_pct=0.5,
+        high_water_mark=71_500.0,
+        opened_at=t0,
+    )
+
+    # 1. Low buy_ratio (0.20) in loss, BUT thin tape (tps = 1.0 < 2.0) -> NO POSITION_SELL_SURGE
+    r_thin = engine.evaluate(
+        _make_snapshot(
+            ts=t0 + timedelta(seconds=25),
+            last_price=70_800,
+            buy_vol_ratio_10s=0.20,
+            ticks_per_sec_10s=1.0,
+        ),
+        position=pos,
+        now=t0 + timedelta(seconds=25),
+    )
+    assert r_thin.triggered is False
+
+    # 2. Low buy_ratio (0.20) + active tape (tps = 3.0), BUT profitable at high_water_mark (71,500) -> NO SELL_SURGE
+    r_high = engine.evaluate(
+        _make_snapshot(
+            ts=t0 + timedelta(seconds=26),
+            last_price=71_500,
+            buy_vol_ratio_10s=0.20,
+            ticks_per_sec_10s=3.0,
+        ),
+        position=pos,
+        now=t0 + timedelta(seconds=26),
+    )
+    assert r_high.triggered is False
+
+    # 3. Low buy_ratio (0.25) + active tape (tps = 2.5) + pullback from peak >= 0.3% (71,500 -> 71,200 = -0.42%) -> FIRES!
+    r_dd = engine.evaluate(
+        _make_snapshot(
+            ts=t0 + timedelta(seconds=27),
+            last_price=71_200,
+            buy_vol_ratio_10s=0.25,
+            ticks_per_sec_10s=2.5,
+        ),
+        position=pos,
+        now=t0 + timedelta(seconds=27),
+    )
+    assert r_dd.triggered is True
+    assert r_dd.event is not None and r_dd.event.trigger_type == TriggerType.POSITION_SELL_SURGE
+
+
+def test_closing_position_and_pending_sell_block_all_llm_triggers() -> None:
+    t0 = datetime(2026, 12, 23, 0, 10, 0, tzinfo=UTC)
+    engine = TriggerEngine(StrategyConfig(preset=PersonalityPreset.AGGRESSIVE))
+    engine.register_symbol("005930", subscribed_at=t0)
+
+    closing_pos = Position(
+        symbol="005930",
+        quantity=10,
+        entry_avg_price=71_000.0,
+        take_profit_pct=1.5,
+        stop_loss_pct=0.8,
+        high_water_mark=71_300.0,
+        state=PositionState.CLOSING,
+        opened_at=t0,
+    )
+    t_after = t0 + timedelta(seconds=30)
+
+    r_closing = engine.evaluate(
+        _make_snapshot(ts=t_after, last_price=70_500, buy_vol_ratio_10s=0.10, ticks_per_sec_10s=5.0),
+        position=closing_pos,
+        now=t_after,
+    )
+    assert r_closing.triggered is False
+    assert "position_not_open" in (r_closing.block_reason or "")
+
+    r_pending = engine.evaluate(
+        _make_snapshot(ts=t_after, last_price=71_300),
+        position=None,
+        has_pending_sell=True,
+        now=t_after,
+    )
+    assert r_pending.triggered is False
+    assert r_pending.block_reason == "pending_sell_order_in_progress"
+
+
+def test_post_exit_cooldown_reentry_count_and_max_reentries_cap() -> None:
+    t0 = datetime(2026, 12, 23, 0, 10, 0, tzinfo=UTC)
+    strategy = StrategyConfig(preset=PersonalityPreset.AGGRESSIVE)
+    assert strategy.triggers.post_exit_cooldown_sec == 180.0
+    assert strategy.triggers.max_reentries_per_symbol == 2
+
+    engine = TriggerEngine(strategy)
+    engine.register_symbol("005380", subscribed_at=t0)
+
+    # Initial entry (#0) -> open -> exit #1 at t0 + 30s
+    r0 = engine.evaluate(_make_snapshot(symbol="005380", ts=t0 + timedelta(seconds=10)), now=t0 + timedelta(seconds=10))
+    assert r0.triggered is True and r0.event is not None and r0.event.snapshot.reentry_count == 0
+    engine.record_position_opened("005380", opened_at=t0 + timedelta(seconds=10))
+    engine.record_position_closed("005380", closed_at=t0 + timedelta(seconds=30))
+    assert engine.get_trade_reentry_count("005380") == 1
+
+    # Watchlist churn (unregister/register) MUST NOT wipe trade history or post-exit cooldown!
+    engine.unregister_symbol("005380")
+    engine.register_symbol("005380", subscribed_at=t0 + timedelta(seconds=40))
+
+    # Within 180s post-exit cooldown (t0 + 120s = 90s after exit) -> BLOCKED
+    r_cd = engine.evaluate(_make_snapshot(symbol="005380", ts=t0 + timedelta(seconds=120)), now=t0 + timedelta(seconds=120))
+    assert r_cd.triggered is False
+    assert "post_exit_cooldown" in (r_cd.block_reason or "")
+
+    # After 180s cooldown (t0 + 215s = 185s after exit) -> Re-entry #1 allowed with reentry_count=1!
+    t_re1 = t0 + timedelta(seconds=215)
+    r1 = engine.evaluate(_make_snapshot(symbol="005380", ts=t_re1), now=t_re1)
+    assert r1.triggered is True and r1.event is not None
+    assert r1.event.snapshot.reentry_count == 1
+    engine.record_position_opened("005380", opened_at=t_re1)
+    engine.record_position_closed("005380", closed_at=t_re1 + timedelta(seconds=30))
+    assert engine.get_trade_reentry_count("005380") == 2
+
+    # After 2nd cooldown -> Re-entry #2 allowed with reentry_count=2!
+    t_re2 = t_re1 + timedelta(seconds=220)
+    r2 = engine.evaluate(_make_snapshot(symbol="005380", ts=t_re2), now=t_re2)
+    assert r2.triggered is True and r2.event is not None
+    assert r2.event.snapshot.reentry_count == 2
+    engine.record_position_opened("005380", opened_at=t_re2)
+    engine.record_position_closed("005380", closed_at=t_re2 + timedelta(seconds=30))
+
+    # After 3rd exit (already used 2 re-entries), even after 180s cooldown -> BLOCKED by max_reentries_reached!
+    t_re3 = t_re2 + timedelta(seconds=250)
+    r3 = engine.evaluate(_make_snapshot(symbol="005380", ts=t_re3), now=t_re3)
+    assert r3.triggered is False
+    assert "max_reentries_reached" in (r3.block_reason or "")
+
+
+def test_fallback_watchlist_trading_blocked_unless_explicitly_enabled() -> None:
+    t0 = datetime(2026, 12, 23, 0, 10, 0, tzinfo=UTC)
+    strategy = StrategyConfig(preset=PersonalityPreset.AGGRESSIVE)
+    assert strategy.screener.allow_fallback_trading is False
+
+    engine = TriggerEngine(strategy)
+    engine.register_symbol("005380", subscribed_at=t0)
+    snap = _make_snapshot(
+        symbol="005380",
+        ts=t0 + timedelta(seconds=10),
+        detection_source="fallback",
+    )
+    res = engine.evaluate(snap, now=t0 + timedelta(seconds=10))
+    assert res.triggered is False
+    assert "fallback_trading_disabled" in (res.block_reason or "")
+
+    # When explicitly enabled in config, fallback symbol can trigger normally
+    strategy_allow = StrategyConfig(preset=PersonalityPreset.AGGRESSIVE)
+    strategy_allow.screener.allow_fallback_trading = True
+    engine_allow = TriggerEngine(strategy_allow)
+    engine_allow.register_symbol("005380", subscribed_at=t0)
+    res_allow = engine_allow.evaluate(snap, now=t0 + timedelta(seconds=10))
+    assert res_allow.triggered is True

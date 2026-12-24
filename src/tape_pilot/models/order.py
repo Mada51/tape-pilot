@@ -174,6 +174,10 @@ class Position(BaseModel):
     state: PositionState = PositionState.OPEN
     detection_source: str = ""
     buy_fee_krw: float = Field(default=0.0, ge=0.0)
+    closed_quantity: int = Field(default=0, ge=0)
+    closed_value_krw: float = Field(default=0.0, ge=0.0)
+    sell_fee_krw: float = Field(default=0.0, ge=0.0)
+    sell_tax_krw: float = Field(default=0.0, ge=0.0)
     exit_price: float | None = None
     exit_reason: CloseReason | None = None
     realized_pnl_krw: float | None = None

@@ -11,6 +11,7 @@ from tape_pilot.kiwoom.schemas import (
     build_place_order_payload,
     build_ws_register_frame,
     is_success_return_code,
+    parse_million_krw,
     parse_padded_float,
     parse_padded_int,
     parse_signed_price,
@@ -150,16 +151,24 @@ def test_parse_padded_helpers() -> None:
     assert parse_padded_float("+02.35") == pytest.approx(2.35)
     assert parse_padded_float("-01.20") == pytest.approx(-1.20)
     assert parse_padded_float("-0071200.5", absolute=True) == pytest.approx(71_200.5)
+    assert parse_million_krw("814394") == 814_394_000_000
+    assert parse_million_krw("+12,345") == 12_345_000_000
+    assert parse_million_krw("") == 0
 
 
 def test_ws_0b_and_0d_parse_signed_prices_and_volumes() -> None:
-    buy_tick = parse_ws_trade_tick("A005930", {"10": "-71200", "15": "+00120", "13": "00050000"})
+    buy_tick = parse_ws_trade_tick(
+        "A005930",
+        {"10": "-71200", "15": "+00120", "13": "00050000", "14": "814394"},
+    )
     assert buy_tick is not None
     assert buy_tick.symbol == "005930"
     assert buy_tick.price == 71_200
     assert buy_tick.side == TradeDirection.BUY
     assert buy_tick.volume == 120
     assert buy_tick.cum_volume == 50_000
+    # FID 14 is in million-KRW units (814,394 million KRW = 814,394,000,000 KRW)
+    assert buy_tick.cum_trading_value == 814_394_000_000
 
     sell_tick = parse_ws_trade_tick("A005930", {"10": "+71100", "15": "-00045"})
     assert sell_tick is not None
@@ -193,12 +202,35 @@ def test_ws_0b_and_0d_parse_signed_prices_and_volumes() -> None:
     assert bal.avg_entry_price == pytest.approx(71_200.0)
     assert bal.current_price == 71_500
 
-    fill = parse_ws_fill("A005930", {"9203": "0001", "9001": "A005930", "907": "2", "901": "-71200", "910": "+71200", "911": "0005"})
+    fill = parse_ws_fill(
+        "A005930",
+        {"9203": "0001", "9001": "A005930", "907": "2", "901": "-71200", "910": "+71200", "911": "0005"},
+    )
     assert fill is not None
     assert fill.symbol == "005930"
     assert fill.order_price == 71_200
     assert fill.exec_price == 71_200
     assert fill.exec_qty == 5
+
+    # Incremental unit fill FIDs (915/914) take precedence over cumulative FIDs (911/910)
+    unit_fill = parse_ws_fill(
+        "A005930",
+        {
+            "9203": "0002",
+            "9001": "A005930",
+            "907": "1",
+            "900": "10",
+            "902": "3",
+            "910": "+71050",
+            "911": "7",
+            "914": "+71100",
+            "915": "3",
+        },
+    )
+    assert unit_fill is not None
+    assert unit_fill.exec_qty == 3
+    assert unit_fill.exec_price == 71_100
+    assert unit_fill.unfilled_qty == 3
 
 
 def test_order_payloads_serialize_strings_and_blank_market_ord_uv() -> None:

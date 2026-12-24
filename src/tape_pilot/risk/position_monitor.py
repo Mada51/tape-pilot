@@ -214,6 +214,59 @@ class PositionMonitor:
             return pos
         return pos
 
+    def apply_sell_fill(
+        self,
+        symbol: str,
+        *,
+        exec_qty: int,
+        exec_price: float,
+        exit_reason: CloseReason | None = None,
+        sell_fee_krw: float = 0.0,
+        sell_tax_krw: float = 0.0,
+        closed_at: datetime | None = None,
+    ) -> Position | None:
+        """Apply an incremental sell fill and close the position ONLY when remaining_qty reaches 0.
+
+        While `remaining_qty > 0`, the position remains in `CLOSING` with decremented `quantity`,
+        returning `None` so split fills are never double-counted as separate completed trades.
+        Once `remaining_qty == 0`, closes the position once using the weighted-average exit price
+        and cumulative sell fees/taxes across all partial fills.
+        """
+        norm = normalize_symbol(symbol)
+        pos = self._positions.get(norm)
+        if pos is None or exec_qty <= 0:
+            return None
+
+        applied_qty = min(exec_qty, pos.quantity)
+        pos.closed_quantity += applied_qty
+        pos.closed_value_krw += float(exec_price) * applied_qty
+        pos.sell_fee_krw = round(pos.sell_fee_krw + sell_fee_krw, 2)
+        pos.sell_tax_krw = round(pos.sell_tax_krw + sell_tax_krw, 2)
+        if exit_reason is not None and pos.exit_reason is None:
+            pos.exit_reason = exit_reason
+
+        remaining_qty = pos.quantity - applied_qty
+        if remaining_qty > 0:
+            pos.quantity = remaining_qty
+            pos.state = PositionState.CLOSING
+            return None
+
+        total_sold_qty = pos.closed_quantity
+        weighted_exit_price = (
+            round(pos.closed_value_krw / total_sold_qty, 4)
+            if total_sold_qty > 0
+            else float(exec_price)
+        )
+        pos.quantity = total_sold_qty
+        return self.mark_closed(
+            norm,
+            exit_price=weighted_exit_price,
+            exit_reason=exit_reason or pos.exit_reason,
+            sell_fee_krw=pos.sell_fee_krw,
+            sell_tax_krw=pos.sell_tax_krw,
+            closed_at=closed_at,
+        )
+
     def mark_closed(
         self,
         symbol: str,
