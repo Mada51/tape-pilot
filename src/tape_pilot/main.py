@@ -277,6 +277,9 @@ class TradingOrchestrator:
         llm_provider: BaseLLMProvider | None = None,
         record_ticks: bool = False,
         enable_dashboard: bool | None = None,
+        fast_eval: bool = False,
+        regular_hours_only: bool = False,
+        replay_progress_callback: Callable[[int], None] | None = None,
         replay_file_path: Path | str | None = None,
         replay_speed: float | None = None,
         export_dir: Path | str | None = None,
@@ -295,9 +298,15 @@ class TradingOrchestrator:
             settings.bot_mode in (BotMode.PAPER, BotMode.LIVE)
             and strategy.market_data.record_ticks_in_paper
         )
+        self._fast_eval = bool(fast_eval)
+        self._regular_hours_only = bool(regular_hours_only)
+        self._replay_progress_callback = replay_progress_callback
         self._enable_dashboard = (
-            settings.dashboard_enabled if enable_dashboard is None else enable_dashboard
+            False
+            if self._fast_eval
+            else (settings.dashboard_enabled if enable_dashboard is None else enable_dashboard)
         )
+        self._dashboard_enabled = self._enable_dashboard
         self._replay_file_path = Path(replay_file_path or settings.replay_file_path)
         self._replay_speed = settings.replay_speed if replay_speed is None else max(0.0, replay_speed)
         self._export_dir = Path(export_dir or strategy.execution.export_dir)
@@ -386,6 +395,19 @@ class TradingOrchestrator:
         if self._settings.bot_mode == BotMode.LIVE:
             return "kiwoom_live"
         return self._execution_backend.value
+
+    @property
+    def _should_refresh_dashboard_on_tick(self) -> bool:
+        """True only when live dashboard is active and not in fast_eval mode."""
+        return self._dashboard_enabled and not self._fast_eval
+
+    @property
+    def dashboard_enabled(self) -> bool:
+        return self._dashboard_enabled
+
+    @property
+    def fast_eval(self) -> bool:
+        return self._fast_eval
 
     # --- Public Properties & Accessors ---
 
@@ -897,18 +919,20 @@ class TradingOrchestrator:
                 self._last_screener_refresh_mono = asyncio.get_running_loop().time()
                 self._last_account_sync_mono = self._last_screener_refresh_mono
 
-            # 6. Build FastAPI dashboard app (always wired; uvicorn server only started when enabled)
-            controls = DashboardControls(
-                toggle_pause_buys=self.toggle_pause_buys,
-                panic_close_all=self.panic_close_all,
-                export_daily_csv=self.export_daily_csv,
-            )
-            self._dashboard_app = create_dashboard_app(self._dashboard_state, controls)
-            await self._refresh_dashboard_state(emit=False)
+            # 6. Build FastAPI dashboard app (skipped in fast_eval mode)
+            if not self._fast_eval:
+                controls = DashboardControls(
+                    toggle_pause_buys=self.toggle_pause_buys,
+                    panic_close_all=self.panic_close_all,
+                    export_daily_csv=self.export_daily_csv,
+                )
+                self._dashboard_app = create_dashboard_app(self._dashboard_state, controls)
+                if self._dashboard_enabled:
+                    await self._refresh_dashboard_state(emit=False)
             self._is_started = True
         except BaseException:
             # Close any already-opened DB (aiosqlite worker thread) / clients immediately so exit cannot hang
-            await self.shutdown(export_csv=False)
+            await self.shutdown(export_csv=False, collect_report=False)
             raise
 
     async def _start_dashboard_server(self) -> None:
@@ -954,7 +978,12 @@ class TradingOrchestrator:
                 unique.append(item)
         return unique
 
-    async def shutdown(self, *, export_csv: bool = True) -> RunReport:
+    async def shutdown(
+        self,
+        *,
+        export_csv: bool = True,
+        collect_report: bool = True,
+    ) -> RunReport:
         """Idempotently stop loops, WS/REST/broker/recorder, optionally export CSV, and close SQLite."""
         if self._housekeeping_task is not None:
             self._housekeeping_task.cancel()
@@ -998,18 +1027,20 @@ class TradingOrchestrator:
         decisions: list[dict[str, Any]] = []
 
         try:
-            if export_csv:
+            should_export_csv = export_csv and not self._fast_eval
+            if collect_report or should_export_csv:
                 trade_date: date | None = (
                     self._replay_trade_date if self._settings.bot_mode == BotMode.REPLAY else None
                 )
-                try:
-                    csv_path = await export_daily_journal_csv(
-                        self._repo,
-                        trade_date=trade_date,
-                        output_dir=self._export_dir,
-                    )
-                except Exception:
-                    logger.exception("Failed to auto-export daily CSV journal during shutdown")
+                if should_export_csv:
+                    try:
+                        csv_path = await export_daily_journal_csv(
+                            self._repo,
+                            trade_date=trade_date,
+                            output_dir=self._export_dir,
+                        )
+                    except Exception:
+                        logger.exception("Failed to auto-export daily CSV journal during shutdown")
 
                 summary_date = trade_date.strftime("%Y-%m-%d") if trade_date is not None else None
                 with suppress(Exception):
@@ -1055,7 +1086,11 @@ class TradingOrchestrator:
             had_error = True
             raise
         finally:
-            report = await self.shutdown(export_csv=(not had_error or self._is_started))
+            ok_for_report = not had_error or self._is_started
+            report = await self.shutdown(
+                export_csv=(not self._fast_eval and ok_for_report),
+                collect_report=ok_for_report,
+            )
 
         return report
 
@@ -1076,24 +1111,48 @@ class TradingOrchestrator:
             else:
                 raise FileNotFoundError(f"Replay file not found: {self._replay_file_path}")
 
-        feed = ReplayFeed.from_jsonl(self._replay_file_path, speed=self._replay_speed)
-        logger.info(
-            "Starting offline replay: file=%s, events=%d, speed=%s",
-            self._replay_file_path,
-            len(feed.items),
-            "max" if self._replay_speed == 0.0 else f"{self._replay_speed}x",
-        )
-        await feed.stream(
-            on_condition=self.handle_condition,
-            on_orderbook=self.handle_orderbook,
-            on_trade=self.handle_trade,
-            on_regime=self.handle_regime,
-            on_supply=self.handle_supply,
-            stop_event=self._stop_event,
-        )
+        if self._replay_speed == 0.0 and (self._fast_eval or self._regular_hours_only):
+            logger.debug(
+                "Streaming offline replay (O(1) RAM): file=%s, regular_hours_only=%s",
+                self._replay_file_path,
+                self._regular_hours_only,
+            )
+            await ReplayFeed.stream_jsonl(
+                self._replay_file_path,
+                on_condition=self.handle_condition,
+                on_orderbook=self.handle_orderbook,
+                on_trade=self.handle_trade,
+                on_regime=self.handle_regime,
+                on_supply=self.handle_supply,
+                stop_event=self._stop_event,
+                regular_hours_only=self._regular_hours_only,
+                progress_callback=self._replay_progress_callback,
+            )
+        else:
+            feed = ReplayFeed.from_jsonl(
+                self._replay_file_path,
+                speed=self._replay_speed,
+                regular_hours_only=self._regular_hours_only,
+            )
+            logger.info(
+                "Starting offline replay: file=%s, events=%d, speed=%s",
+                self._replay_file_path,
+                len(feed.items),
+                "max" if self._replay_speed == 0.0 else f"{self._replay_speed}x",
+            )
+            await feed.stream(
+                on_condition=self.handle_condition,
+                on_orderbook=self.handle_orderbook,
+                on_trade=self.handle_trade,
+                on_regime=self.handle_regime,
+                on_supply=self.handle_supply,
+                stop_event=self._stop_event,
+                regular_hours_only=self._regular_hours_only,
+            )
         # Final housekeeping pass for any expired resting limit orders / EOD checks
         await self._check_replay_housekeeping()
-        await self._refresh_dashboard_state(emit=True)
+        if self._should_refresh_dashboard_on_tick:
+            await self._refresh_dashboard_state(emit=True)
 
     # --- Real-time Event Pipeline ---
 
@@ -1126,7 +1185,8 @@ class TradingOrchestrator:
         self._events_processed += 1
 
         await self._condition_screener.handle_condition_event(event)
-        await self._refresh_dashboard_state(emit=True)
+        if self._should_refresh_dashboard_on_tick:
+            await self._refresh_dashboard_state(emit=True)
 
     async def handle_orderbook(self, orderbook: OrderbookSnapshot) -> None:
         """Process 0D orderbook snapshot: update MarketDataEngine and paper broker matching."""
@@ -1167,10 +1227,11 @@ class TradingOrchestrator:
             else self._position_monitor.on_tick(tick, now_kst=now_kst)
         )
 
-        # Persist updated highest_price when it advances on an open position
+        # Persist updated highest_price when it advances on an open position (skipped in fast_eval)
         open_pos = self._position_monitor.get(norm)
         if (
-            open_pos is not None
+            not self._fast_eval
+            and open_pos is not None
             and open_pos.position_id is not None
             and open_pos.highest_price > self._last_highest_persisted.get(norm, 0.0)
         ):
@@ -1179,17 +1240,19 @@ class TradingOrchestrator:
             await self._repo.update_position_highest(open_pos.position_id, open_pos.highest_price)
 
         if exit_intent is not None:
-            self._dashboard_state.set_trigger_status(
-                norm,
-                f"EXIT: {exit_intent.close_reason.value if exit_intent.close_reason else 'CLOSE'}",
-            )
+            if not self._fast_eval:
+                self._dashboard_state.set_trigger_status(
+                    norm,
+                    f"EXIT: {exit_intent.close_reason.value if exit_intent.close_reason else 'CLOSE'}",
+                )
             try:
                 await self._submit_intent(exit_intent, ts=tick.timestamp)
             except Exception:
                 if norm not in self._current_pending_sell_symbols():
                     self._position_monitor.revert_closing(norm)
                 logger.exception("[%s] 0ms exit submission failed", norm)
-            await self._refresh_dashboard_state(emit=True)
+            if self._should_refresh_dashboard_on_tick:
+                await self._refresh_dashboard_state(emit=True)
             return
 
         # Step 2: Check resting limit order timeouts in replay mode
@@ -1198,7 +1261,8 @@ class TradingOrchestrator:
 
         # Step 3: Stage-1 Local Trigger -> Stage-2 LLM -> RiskManager -> Broker
         await self._evaluate_snapshot_for_llm(snapshot, now=tick.timestamp, now_kst=now_kst)
-        await self._refresh_dashboard_state(emit=False)
+        if self._should_refresh_dashboard_on_tick:
+            await self._refresh_dashboard_state(emit=False)
 
     async def _maybe_record_blocked_signal(
         self,
@@ -1210,7 +1274,7 @@ class TradingOrchestrator:
     ) -> None:
         """Persist throttled Stage-1 blocked entry signals for post-market AI analysis."""
         tel = self._strategy.telemetry
-        if not tel.record_blocked_signals or self._repo is None:
+        if self._fast_eval or not tel.record_blocked_signals or self._repo is None:
             return
         sym = normalize_symbol(snapshot.symbol)
         throttle_key = (sym, block_key)
@@ -1360,26 +1424,27 @@ class TradingOrchestrator:
             created_at=now,
         )
 
-        self._dashboard_state.record_decision(
-            {
-                "id": decision_id,
-                "timestamp": now.isoformat(),
-                "symbol": sym,
-                "detection_source": snapshot.detection_source or "unknown",
-                "trigger_type": trig_event.trigger_type.value,
-                "action": decision.action.value,
-                "confidence": decision.confidence,
-                "order_type": decision.order_type.value,
-                "latency_ms": llm_result.latency_ms,
-                "provider": llm_result.provider,
-                "model": llm_result.model,
-                "is_fallback": llm_result.is_fallback,
-                "risk_approved": risk_approved,
-                "risk_reject_reason": risk_reject_reason,
-                "reason": decision.reason,
-            },
-            emit=True,
-        )
+        if not self._fast_eval:
+            self._dashboard_state.record_decision(
+                {
+                    "id": decision_id,
+                    "timestamp": now.isoformat(),
+                    "symbol": sym,
+                    "detection_source": snapshot.detection_source or "unknown",
+                    "trigger_type": trig_event.trigger_type.value,
+                    "action": decision.action.value,
+                    "confidence": decision.confidence,
+                    "order_type": decision.order_type.value,
+                    "latency_ms": llm_result.latency_ms,
+                    "provider": llm_result.provider,
+                    "model": llm_result.model,
+                    "is_fallback": llm_result.is_fallback,
+                    "risk_approved": risk_approved,
+                    "risk_reject_reason": risk_reject_reason,
+                    "reason": decision.reason,
+                },
+                emit=self._should_refresh_dashboard_on_tick,
+            )
 
         if not risk_approved or approved_intent is None:
             return
@@ -1415,7 +1480,8 @@ class TradingOrchestrator:
             except Exception:
                 logger.exception("[%s] BUY order submission failed", sym)
 
-        await self._refresh_dashboard_state(emit=True)
+        if self._should_refresh_dashboard_on_tick:
+            await self._refresh_dashboard_state(emit=True)
 
     async def _submit_intent(self, intent: OrderIntent, *, ts: datetime) -> OrderRecord:
         assert self._broker is not None
@@ -1451,7 +1517,8 @@ class TradingOrchestrator:
                 self._last_highest_persisted[sym] = pos.highest_price
             self._watchlist.mark_held(sym)
 
-        await self._refresh_dashboard_state(emit=True)
+        if self._should_refresh_dashboard_on_tick:
+            await self._refresh_dashboard_state(emit=True)
 
     async def _on_position_closed(self, pos: Position) -> None:
         assert self._repo is not None
@@ -1465,7 +1532,8 @@ class TradingOrchestrator:
             closed_at=pos.closed_at or self._now_utc(),
         )
         self._last_highest_persisted.pop(sym, None)
-        await self._refresh_dashboard_state(emit=True)
+        if self._should_refresh_dashboard_on_tick:
+            await self._refresh_dashboard_state(emit=True)
 
     # --- Background 1-second Housekeeping Loop ---
 
@@ -1560,7 +1628,8 @@ class TradingOrchestrator:
                 with suppress(Exception):
                     self._recorder.maybe_rollover(now=ref_utc)
 
-        await self._refresh_dashboard_state(emit=True)
+        if self._should_refresh_dashboard_on_tick:
+            await self._refresh_dashboard_state(emit=True)
 
     async def _poll_multifactor_context(self, *, now: datetime, force: bool = False) -> None:
         """Asynchronously refresh market regime (12s) and watchlist program supply (25s) caches."""

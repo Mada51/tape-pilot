@@ -597,6 +597,7 @@ async def test_dual_client_real_readonly_plus_kiwoom_paper_full_isolation(tmp_pa
             assert len(data_requests) == before_count
 
             # Dashboard /api/state exposes topology
+            await orch._refresh_dashboard_state(emit=False)
             client = TestClient(orch.dashboard_app)
             status = client.get("/api/state").json()["status"]
             assert status["market_data_source"] == "real_readonly"
@@ -816,6 +817,7 @@ async def test_virtual_shadow_backend_realtime_buy_fill_close_accounting_and_sql
         assert summary.avg_slippage_bps > 0.0  # buy slipped +100 KRW vs expected 70,000
 
         # Verify Dashboard /api/state exposes real_readonly + virtual
+        await orch._refresh_dashboard_state(emit=False)
         client = TestClient(orch.dashboard_app)
         state = client.get("/api/state").json()
         assert state["status"]["market_data_source"] == "real_readonly"

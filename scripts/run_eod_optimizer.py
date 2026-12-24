@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,26 +77,42 @@ async def run_eod_pipeline(
     model: str | None = None,
     lookback_days: int | None = None,
     min_val_improvement_krw: float = 0.0,
+    regular_hours_only: bool = True,
+    max_files: int = 0,
     dry_run: bool = True,
     repo_root: Path | None = None,
     settings: AppSettings | None = None,
     proposer: BaseOptimizerProposer | None = None,
     out: TextIO = sys.stdout,
+    progress_out: TextIO | None = None,
 ) -> OptimizerRunResult:
     """Execute the full EOD analysis -> proposal -> Train/Val A/B evaluation -> report/PR pipeline."""
+    pipeline_started = time.perf_counter()
+    p_stream = progress_out if progress_out is not None else out
+
+    def _progress(msg: str) -> None:
+        p_stream.write(msg + "\n")
+        p_stream.flush()
+
     resolved_settings = settings or AppSettings()
     strategy_path = Path(strategy_config_path)
     baseline_strategy = load_strategy_config(strategy_path)
     root = repo_root or _REPO_ROOT
 
     # Step 1: Quantitative EOD SQLite analysis
+    t1 = time.perf_counter()
     diagnostic = analyze_database(
         db_path,
         lookback_days=lookback_days,
         initial_equity_krw=baseline_strategy.execution.initial_paper_cash_krw,
     )
+    t1_elapsed = time.perf_counter() - t1
+    _progress(
+        f"[1/4] SQLite 진단 분석 완료 "
+        f"(거래 {diagnostic.total_trades}건, 차단 {diagnostic.blocked_signals_total}건, {t1_elapsed:.2f}s)"
+    )
 
-    # Step 2: Reasoning LLM proposal (or injected mock proposer)
+    # Step 2: Reasoning LLM proposal (or injected mock proposer) + hard-bound validation
     active_proposer = proposer or create_optimizer_proposer(
         provider=provider,
         settings=resolved_settings,
@@ -103,16 +120,25 @@ async def run_eod_pipeline(
         model=model,
     )
     owned_proposer = proposer is None
+    _progress(
+        f"[2/4] LLM 개선안 제안 중 (provider={active_proposer.provider_name}, model={active_proposer.model})..."
+    )
+    t2 = time.perf_counter()
     try:
         proposal_batch = await active_proposer.propose(diagnostic, baseline_strategy)
     finally:
         if owned_proposer:
             await active_proposer.close()
 
-    # Step 3: Strict whitelist & cost-defense hard-bound validation
     validated = validate_candidates(proposal_batch.candidates, baseline_strategy)
+    accepted_count = sum(1 for vc in validated if vc.accepted)
+    t2_elapsed = time.perf_counter() - t2
+    _progress(
+        f"[2/4] LLM 개선안 제안 완료 -> 후보 {len(proposal_batch.candidates)}건 생성 "
+        f"(하드바운드 통과 {accepted_count}건, {t2_elapsed:.1f}s)"
+    )
 
-    # Step 4: Chronological Train 70% / Val 30% A/B evaluation + regression gate
+    # Step 3: Chronological Train 70% / Val 30% A/B evaluation + regression gate (fast_eval + :memory:)
     gate = AcceptanceGate(min_val_improvement_krw=max(0.0, min_val_improvement_krw))
     evaluation = await evaluate_candidates(
         baseline_strategy=baseline_strategy,
@@ -120,6 +146,9 @@ async def run_eod_pipeline(
         replay_dir=replay_dir,
         regression_file=Path(regression_file),
         gate=gate,
+        regular_hours_only=regular_hours_only,
+        max_files=max(0, max_files),
+        progress_callback=_progress,
     )
 
     winner_diff = ""
@@ -133,7 +162,7 @@ async def run_eod_pipeline(
             patched_yaml = update_strategy_yaml_text(orig_yaml, winner_ev.parameter_patch)
             winner_diff = build_yaml_diff(orig_yaml, patched_yaml, filename=str(strategy_path))
 
-    # Step 5: Safe PR creation (ONLY when --create-pr is explicitly passed and winner passed gate)
+    # Step 4: Safe PR creation (ONLY when --create-pr is explicitly passed and winner passed gate) + Report
     if dry_run:
         pr_result = PRCreationResult(
             created=False,
@@ -153,7 +182,6 @@ async def run_eod_pipeline(
             evaluation=evaluation,
         )
 
-    # Step 6: Render & save Markdown report (`data/reports/eod_YYYYMMDD_HHMM.md`)
     markdown = render_eod_markdown_report(
         diagnostic=diagnostic,
         proposal_summary=proposal_batch.summary,
@@ -165,7 +193,14 @@ async def run_eod_pipeline(
     )
     report_path = save_eod_report(markdown, report_dir=report_dir)
 
-    out.write(markdown + "\n")
+    verdict_display = "ACCEPTED" if evaluation.verdict == "CANDIDATE_SELECTED" else "NO_CHANGE"
+    total_elapsed = time.perf_counter() - pipeline_started
+    _progress(
+        f"[4/4] 최종 판정: {verdict_display} ({evaluation.verdict_reason}) | "
+        f"리포트: {report_path} (총 소요 {total_elapsed:.1f}s)"
+    )
+
+    out.write("\n" + markdown + "\n")
     out.write(f"\n[EOD Optimizer] Report saved to: {report_path}\n")
     out.flush()
 
@@ -245,6 +280,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Minimum required Validation net PnL improvement over baseline in KRW (default: 0)",
     )
+    parser.add_argument(
+        "--max-files",
+        type=int,
+        default=0,
+        help="Limit evaluation to most recent N production replay files (0 = unlimited, useful for fast smoke runs)",
+    )
+    parser.add_argument(
+        "--include-after-hours",
+        action="store_true",
+        default=False,
+        help="Include after-hours/non-regular recordings outside 09:00~15:30 KST (default: excluded)",
+    )
     return parser
 
 
@@ -263,6 +310,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 model=args.model,
                 lookback_days=args.lookback_days,
                 min_val_improvement_krw=args.min_val_improvement_krw,
+                regular_hours_only=not args.include_after_hours,
+                max_files=max(0, args.max_files),
                 dry_run=args.dry_run,
                 settings=settings,
             )
