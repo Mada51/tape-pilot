@@ -21,6 +21,7 @@ import sys
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TextIO
 
@@ -40,6 +41,7 @@ from tape_pilot.optimizer.evaluator import (  # noqa: E402
 )
 from tape_pilot.optimizer.pr_creator import (  # noqa: E402
     PRCreationResult,
+    build_eod_report_payload,
     build_yaml_diff,
     create_tuning_pr,
     render_eod_markdown_report,
@@ -53,6 +55,8 @@ from tape_pilot.optimizer.proposer import (  # noqa: E402
     validate_candidates,
 )
 
+_KST = timezone(timedelta(hours=9))
+
 
 @dataclass(slots=True)
 class OptimizerRunResult:
@@ -64,6 +68,7 @@ class OptimizerRunResult:
     markdown_report: str
     report_path: Path
     pr_result: PRCreationResult
+    json_report_path: Path | None = None
 
 
 async def run_eod_pipeline(
@@ -151,16 +156,20 @@ async def run_eod_pipeline(
         progress_callback=_progress,
     )
 
+    # Compute strategy.yaml diff for every hard-bound-accepted candidate (for Tab 2 diff viewer)
+    candidate_diffs: dict[str, str] = {}
+    if strategy_path.exists():
+        orig_yaml = strategy_path.read_text(encoding="utf-8")
+        for vc in validated:
+            if vc.accepted and vc.normalized_patch:
+                patched_yaml = update_strategy_yaml_text(orig_yaml, vc.normalized_patch)
+                candidate_diffs[vc.candidate.name] = build_yaml_diff(
+                    orig_yaml, patched_yaml, filename=str(strategy_path)
+                )
+
     winner_diff = ""
     if evaluation.verdict == "CANDIDATE_SELECTED" and evaluation.winner_name:
-        winner_ev = next(
-            (ev for ev in evaluation.candidates if ev.name == evaluation.winner_name),
-            None,
-        )
-        if winner_ev is not None and strategy_path.exists():
-            orig_yaml = strategy_path.read_text(encoding="utf-8")
-            patched_yaml = update_strategy_yaml_text(orig_yaml, winner_ev.parameter_patch)
-            winner_diff = build_yaml_diff(orig_yaml, patched_yaml, filename=str(strategy_path))
+        winner_diff = candidate_diffs.get(evaluation.winner_name, "")
 
     # Step 4: Safe PR creation (ONLY when --create-pr is explicitly passed and winner passed gate) + Report
     if dry_run:
@@ -182,26 +191,49 @@ async def run_eod_pipeline(
             evaluation=evaluation,
         )
 
+    report_now_kst = datetime.now(_KST)
+    report_id = f"eod_{report_now_kst.strftime('%Y%m%d_%H%M')}"
+    proposer_label = f"{active_proposer.provider_name}/{active_proposer.model}"
+
     markdown = render_eod_markdown_report(
         diagnostic=diagnostic,
         proposal_summary=proposal_batch.summary,
-        proposer_model=f"{active_proposer.provider_name}/{active_proposer.model}",
+        proposer_model=proposer_label,
         validated_candidates=validated,
         evaluation=evaluation,
         winner_diff=winner_diff,
         pr_result=pr_result,
     )
-    report_path = save_eod_report(markdown, report_dir=report_dir)
+    structured_payload = build_eod_report_payload(
+        report_id=report_id,
+        generated_at_kst=report_now_kst,
+        diagnostic=diagnostic,
+        proposal_summary=proposal_batch.summary,
+        proposer_model=proposer_label,
+        validated_candidates=validated,
+        evaluation=evaluation,
+        candidate_diffs=candidate_diffs,
+        winner_diff=winner_diff,
+        pr_result=pr_result,
+    )
+    report_path = save_eod_report(
+        markdown,
+        report_dir=report_dir,
+        now_kst=report_now_kst,
+        structured_payload=structured_payload,
+    )
+    json_report_path = report_path.with_suffix(".json")
 
     verdict_display = "ACCEPTED" if evaluation.verdict == "CANDIDATE_SELECTED" else "NO_CHANGE"
     total_elapsed = time.perf_counter() - pipeline_started
     _progress(
         f"[4/4] 최종 판정: {verdict_display} ({evaluation.verdict_reason}) | "
-        f"리포트: {report_path} (총 소요 {total_elapsed:.1f}s)"
+        f"리포트: {report_path} (+ {json_report_path.name}) (총 소요 {total_elapsed:.1f}s)"
     )
 
     out.write("\n" + markdown + "\n")
     out.write(f"\n[EOD Optimizer] Report saved to: {report_path}\n")
+    out.write(f"[EOD Optimizer] JSON saved to: {json_report_path}\n")
     out.flush()
 
     return OptimizerRunResult(
@@ -211,6 +243,7 @@ async def run_eod_pipeline(
         markdown_report=markdown,
         report_path=report_path,
         pr_result=pr_result,
+        json_report_path=json_report_path,
     )
 
 

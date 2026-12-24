@@ -169,7 +169,8 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.execution.backend == ExecutionBackend.KIWOOM_PAPER
 
     assert strategy.telemetry.record_blocked_signals is True
-    assert strategy.telemetry.blocked_signal_sample_interval_sec == pytest.approx(5.0)
+    assert strategy.telemetry.blocked_signal_sample_interval_sec == pytest.approx(60.0)
+    assert strategy.telemetry.skip_after_hours_blocked_signals is True
     assert strategy.triggers.max_last_1m_upper_wick_ratio == pytest.approx(0.70)
     assert strategy.triggers.min_last_1m_body_pct == pytest.approx(-0.80)
 

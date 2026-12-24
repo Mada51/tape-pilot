@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>tape-pilot | KRX 실시간 단타 모니터링</title>
+  <title>tape-pilot | KRX 멀티팩터 단타 관제 &amp; EOD AI 복기</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Panel 1: Top Status Bar -->
+    <!-- Top Fixed Status Bar -->
     <header class="status-bar" aria-label="봇 상태 요약">
       <div class="status-left">
         <div class="brand">
@@ -16,6 +16,7 @@
           <h1>tape-pilot</h1>
           <span class="badge badge-mode" id="badge-mode">-</span>
           <span class="badge badge-preset" id="badge-preset">-</span>
+          <span class="badge badge-regime-neutral" id="market-regime">레짐: NEUTRAL</span>
         </div>
         <div class="status-meta">
           <span class="meta-chip" id="ws-status">WS: 확인 중</span>
@@ -32,6 +33,10 @@
           <strong class="metric-value num" id="metric-cash">-</strong>
         </div>
         <div class="metric-box">
+          <span class="metric-label">총자산</span>
+          <strong class="metric-value num" id="metric-equity">-</strong>
+        </div>
+        <div class="metric-box">
           <span class="metric-label">당일 실현손익</span>
           <strong class="metric-value num" id="metric-realized">-</strong>
         </div>
@@ -46,7 +51,7 @@
       </div>
     </header>
 
-    <!-- Panel 5: Manual Control Bar -->
+    <!-- Manual Control Bar -->
     <section class="control-bar" aria-label="수동 제어">
       <div class="control-buttons">
         <button type="button" id="btn-pause-buys" class="btn btn-warning">
@@ -61,85 +66,356 @@
       </div>
       <div class="control-meta">
         <span id="summary-inline" class="summary-inline num">거래 0건 · 승률 0.0% · 평균지연 0ms</span>
-        <span id="last-updated" class="last-updated num">갱신 대기 중</span>
+        <span id="last-updated" class="last-updated num">KST 갱신 대기 중</span>
       </div>
     </section>
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-    <!-- Main Dashboard Grid -->
-    <main class="main-grid">
-      <!-- Panel 2: Real-time Watchlist Table -->
-      <section class="panel panel-watchlist">
-        <div class="panel-header">
-          <h2>실시간 감시 종목 (Watchlist)</h2>
-          <span class="panel-count" id="watchlist-count">0종목</span>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>종목</th>
-                <th class="num">편입경과</th>
-                <th class="num">현재가</th>
-                <th class="num">VWAP 괴리</th>
-                <th class="num">잔량비(5)</th>
-                <th class="num">10s 매수비중</th>
-                <th class="num">체결강도</th>
-                <th class="num">틱 가속도</th>
-                <th>최근 트리거 / 차단 상태</th>
-              </tr>
-            </thead>
-            <tbody id="watchlist-tbody">
-              <tr>
-                <td colspan="9" class="empty-cell">감시 종목 수신 대기 중...</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+    <!-- 3-Tab Navigation Bar -->
+    <nav class="tab-bar" role="tablist" aria-label="대시보드 탭">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="live" id="tab-btn-live">
+        실시간 매매
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="eod" id="tab-btn-eod">
+        EOD AI 복기 &amp; A/B
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="analytics" id="tab-btn-analytics">
+        매매·차단 분석
+      </button>
+    </nav>
 
-      <!-- Panel 3: Open Positions Cards -->
-      <section class="panel panel-positions">
-        <div class="panel-header">
-          <h2>현재 보유 포지션</h2>
-          <span class="panel-count" id="positions-count">0종목</span>
-        </div>
-        <div id="positions-container" class="positions-grid">
-          <div class="empty-card">현재 보유 중인 포지션이 없습니다.</div>
-        </div>
-      </section>
+    <!-- TAB 1: Real-Time Trading -->
+    <main id="panel-tab-live" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-live">
+      <div class="main-grid">
+        <section class="panel panel-watchlist">
+          <div class="panel-header">
+            <h2>실시간 감시 종목 (멀티팩터 Watchlist)</h2>
+            <span class="panel-count" id="watchlist-count">0종목</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>종목 / 탐지소스</th>
+                  <th class="num">경과</th>
+                  <th class="num">현재가</th>
+                  <th class="num">VWAP 괴리</th>
+                  <th class="num">잔량비(5)</th>
+                  <th class="num">10s 매수</th>
+                  <th class="num">체결강도</th>
+                  <th class="num">틱 가속도</th>
+                  <th>3분봉 추세 / 1분봉</th>
+                  <th class="num">프로그램(누적 / 5m)</th>
+                  <th>트리거 / 차단</th>
+                </tr>
+              </thead>
+              <tbody id="watchlist-tbody">
+                <tr>
+                  <td colspan="11" class="empty-cell">감시 종목 수신 대기 중...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
 
-      <!-- Panel 4: LLM Decision Timeline -->
-      <section class="panel panel-decisions">
-        <div class="panel-header">
-          <h2>LLM 의사결정 타임라인</h2>
-          <span class="panel-count" id="decisions-count">0건</span>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>시각</th>
-                <th>종목</th>
-                <th>트리거</th>
-                <th>판단</th>
-                <th class="num">신뢰도</th>
-                <th class="num">지연(ms)</th>
-                <th>리스크 검증</th>
-                <th>LLM 판단 근거 (reason)</th>
-              </tr>
-            </thead>
-            <tbody id="decisions-tbody">
-              <tr>
-                <td colspan="8" class="empty-cell">LLM 의사결정 이력이 아직 없습니다.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+        <section class="panel panel-positions">
+          <div class="panel-header">
+            <h2>현재 보유 포지션</h2>
+            <span class="panel-count" id="positions-count">0종목</span>
+          </div>
+          <div id="positions-container" class="positions-grid">
+            <div class="empty-card">현재 보유 중인 포지션이 없습니다.</div>
+          </div>
+        </section>
+
+        <section class="panel panel-decisions">
+          <div class="panel-header">
+            <h2>실시간 LLM 판단 피드 (KST)</h2>
+            <span class="panel-count" id="decisions-count">0건</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>시각(KST)</th>
+                  <th>종목</th>
+                  <th>트리거</th>
+                  <th>판단</th>
+                  <th class="num">신뢰도</th>
+                  <th class="num">지연(ms)</th>
+                  <th>리스크 검증</th>
+                  <th>LLM 판단 근거 (reason)</th>
+                </tr>
+              </thead>
+              <tbody id="decisions-tbody">
+                <tr>
+                  <td colspan="8" class="empty-cell">LLM 의사결정 이력이 아직 없습니다.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
     </main>
+
+    <!-- TAB 2: EOD AI Review & A/B -->
+    <section id="panel-tab-eod" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-eod">
+      <div class="eod-layout">
+        <!-- Left Sidebar: Runner + Report List -->
+        <aside class="eod-sidebar">
+          <section class="panel">
+            <div class="panel-header">
+              <h2>EOD 분석 실행</h2>
+              <span class="badge badge-hold" id="optimizer-status-badge">IDLE</span>
+            </div>
+            <div class="runner-controls">
+              <div class="runner-row">
+                <label for="opt-provider">모델</label>
+                <select id="opt-provider" class="input-ctrl">
+                  <option value="gemini" selected>gemini (gemini-4-neon)</option>
+                  <option value="mock">mock (오프라인 테스트)</option>
+                </select>
+              </div>
+              <div class="runner-row">
+                <label for="opt-max-files">최대 파일</label>
+                <input id="opt-max-files" class="input-ctrl num" type="number" min="0" max="100" value="0" title="0 = 전체 정규장 파일" />
+              </div>
+              <button type="button" id="btn-run-optimizer" class="btn btn-primary btn-block">
+                EOD 분석 실행 (Dry-Run)
+              </button>
+              <div id="optimizer-meta" class="muted-note num">대기 중</div>
+            </div>
+            <pre id="eod-console" class="console-viewer num">콘솔 로그 대기 중...</pre>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>날짜별 리포트 목록</h2>
+              <button type="button" id="btn-refresh-reports" class="btn btn-xs btn-secondary">새로고침</button>
+            </div>
+            <div id="eod-report-list" class="report-list">
+              <div class="empty-card">저장된 EOD 리포트가 없습니다.</div>
+            </div>
+          </section>
+        </aside>
+
+        <!-- Right Detail Pane -->
+        <div class="eod-main">
+          <section class="panel" id="eod-detail-panel">
+            <div class="panel-header eod-detail-header">
+              <div>
+                <h2 id="eod-detail-title">리포트를 선택하세요</h2>
+                <div class="muted-note" id="eod-detail-sub">-</div>
+              </div>
+              <div class="eod-detail-badges">
+                <span class="badge badge-hold" id="eod-verdict-badge">-</span>
+                <span id="eod-pr-link-wrap"></span>
+              </div>
+            </div>
+            <div id="eod-legacy-banner" class="info-banner hidden">
+              기존 마크다운 전용 리포트입니다. 요약 KPI는 원문에서 추출되었으며 상세 A/B 표는 아래 원문에서 확인할 수 있습니다.
+            </div>
+            <div id="eod-kpi-grid" class="kpi-grid"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Baseline vs 후보 Train/Val A/B 성과 비교</h2>
+              <span class="panel-count" id="eod-split-info">-</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>모델 / 후보</th>
+                    <th>Split</th>
+                    <th class="num">거래수</th>
+                    <th class="num">승률</th>
+                    <th class="num">Net 손익</th>
+                    <th class="num">Δ 손익</th>
+                    <th class="num">PF</th>
+                    <th class="num">MDD</th>
+                    <th>게이트 판정</th>
+                  </tr>
+                </thead>
+                <tbody id="eod-ab-tbody">
+                  <tr>
+                    <td colspan="9" class="empty-cell">비교할 리포트를 선택해 주세요.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>후보별 AI 가설 &amp; strategy.yaml 변경 Diff</h2>
+              <span class="panel-count" id="eod-cand-count">0건</span>
+            </div>
+            <div id="eod-candidates-container" class="candidates-list">
+              <div class="empty-card">후보 상세 데이터가 없습니다.</div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <details id="eod-md-details">
+              <summary class="md-summary">마크다운 원문 보기</summary>
+              <pre id="eod-raw-md" class="raw-md-viewer">(원문 없음)</pre>
+            </details>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Trade & Blocked Signal Analytics -->
+    <section id="panel-tab-analytics" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-analytics">
+      <div class="panel analytics-toolbar">
+        <div class="filter-group" role="group" aria-label="조회 기간">
+          <button type="button" class="btn btn-filter" data-days="1">최근 1일</button>
+          <button type="button" class="btn btn-filter active" data-days="7">최근 7일</button>
+          <button type="button" class="btn btn-filter" data-days="30">최근 30일</button>
+        </div>
+        <div class="control-meta">
+          <span id="analytics-summary-inline" class="summary-inline num">거래 0건 · Net 0원</span>
+          <button type="button" id="btn-refresh-analytics" class="btn btn-xs btn-secondary">새로고침</button>
+        </div>
+      </div>
+
+      <div class="analytics-grid">
+        <section class="panel">
+          <div class="panel-header">
+            <h2>탐지 소스별 손익 (조건식 vs 랭킹)</h2>
+            <span class="panel-count" id="analytics-source-count">0개</span>
+          </div>
+          <div id="analytics-source-groups" class="group-chips"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>탐지 소스</th>
+                  <th>구분</th>
+                  <th class="num">거래수</th>
+                  <th class="num">승률</th>
+                  <th class="num">Gross 손익</th>
+                  <th class="num">Net 손익</th>
+                  <th class="num">평균보유</th>
+                </tr>
+              </thead>
+              <tbody id="analytics-source-tbody">
+                <tr>
+                  <td colspan="7" class="empty-cell">조회 데이터가 없습니다.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h2>청산 사유별(exit_reason) 손익</h2>
+            <span class="panel-count" id="analytics-exit-count">0개</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>청산 사유</th>
+                  <th class="num">거래수</th>
+                  <th class="num">승률</th>
+                  <th class="num">Gross 손익</th>
+                  <th class="num">Net 손익</th>
+                  <th class="num">평균보유</th>
+                </tr>
+              </thead>
+              <tbody id="analytics-exit-tbody">
+                <tr>
+                  <td colspan="6" class="empty-cell">조회 데이터가 없습니다.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel panel-span-full">
+          <div class="panel-header">
+            <h2>최근 종료 포지션 (행 클릭 시 매수·매도 LLM 판단 타임라인 표시)</h2>
+            <span class="panel-count" id="analytics-pos-count">0건</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>청산시각(KST)</th>
+                  <th>종목</th>
+                  <th>탐지 소스</th>
+                  <th class="num">진입가</th>
+                  <th class="num">청산가</th>
+                  <th class="num">수량</th>
+                  <th class="num">보유시간</th>
+                  <th>청산 사유</th>
+                  <th class="num">Net 손익</th>
+                  <th class="num">수익률</th>
+                </tr>
+              </thead>
+              <tbody id="analytics-positions-tbody">
+                <tr>
+                  <td colspan="10" class="empty-cell">종료 포지션 기록이 없습니다.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel panel-span-full">
+          <div class="panel-header">
+            <h2>blocked_signals Top 10 (장중 주요 차단 사유)</h2>
+            <span class="panel-count" id="analytics-blocked-count">0건</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>차단 키</th>
+                  <th class="num">발생 건수</th>
+                  <th class="num">종목 수</th>
+                  <th class="num">평균 VWAP 괴리</th>
+                  <th class="num">평균 10s 매수</th>
+                  <th class="num">평균 체결강도</th>
+                  <th>최근 시각(KST)</th>
+                  <th>샘플 사유</th>
+                </tr>
+              </thead>
+              <tbody id="analytics-blocked-tbody">
+                <tr>
+                  <td colspan="8" class="empty-cell">차단 시그널 기록이 없습니다.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
   </div>
+
+  <!-- Position LLM Decision Timeline Drawer -->
+  <div id="timeline-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="timeline-drawer" class="timeline-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="timeline-title">
+    <div class="drawer-header">
+      <div>
+        <h2 id="timeline-title">포지션 LLM 판단 타임라인</h2>
+        <div class="muted-note num" id="timeline-subtitle">-</div>
+      </div>
+      <button type="button" id="btn-close-timeline" class="btn btn-xs btn-secondary">닫기 (ESC)</button>
+    </div>
+    <div id="timeline-position-summary" class="timeline-summary"></div>
+    <div class="drawer-body">
+      <h3>진입 전후 LLM 판단 내역 (opened -60s ~ closed +30s)</h3>
+      <div id="timeline-decisions" class="timeline-list"></div>
+      <h3 class="mt-16">체결 내역 (fills)</h3>
+      <div id="timeline-fills" class="table-wrap"></div>
+    </div>
+  </aside>
 
   <script src="/static/app.js" defer></script>
 </body>
