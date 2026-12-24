@@ -1175,3 +1175,96 @@ async def test_tick_recorder_auto_compresses_jsonl_gz_rolls_over_and_enforces_re
     # Direct cleanup helper returns empty list when nothing else is expired
     assert cleanup_expired_recordings(replays_dir, retention_days=30, now=day2_ts) == []
 
+
+@pytest.mark.asyncio
+async def test_program_supply_ka90008_sequential_pacing_and_429_resilience() -> None:
+    """Verify ka90008 polls symbols sequentially with >= 0.40s pacing (no burst) and halts cycle on HTTP 429."""
+    import asyncio
+
+    from tape_pilot.kiwoom.exceptions import KiwoomRateLimitError
+
+    events: list[str] = []
+    sleeps: list[float] = []
+    active_calls = 0
+    max_concurrent_calls = 0
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        events.append(f"sleep:{delay:.2f}")
+
+    class _PacingRest:
+        def __init__(self, rate_limit_symbol: str | None = None) -> None:
+            self.rate_limit_symbol = rate_limit_symbol
+            self.called_symbols: list[str] = []
+
+        async def get_symbol_program_trend(
+            self, *, symbol: str, date: str, amt_qty_tp: str = "1"
+        ) -> dict[str, Any]:
+            nonlocal active_calls, max_concurrent_calls
+            active_calls += 1
+            max_concurrent_calls = max(max_concurrent_calls, active_calls)
+            try:
+                events.append(f"call:{symbol}")
+                self.called_symbols.append(symbol)
+                await asyncio.sleep(0)
+                if symbol == self.rate_limit_symbol:
+                    raise KiwoomRateLimitError("Kiwoom REST 429 rate limit exhausted on TR ka90008")
+                return {
+                    "stk_tm_prm_trde_trnsn": [
+                        {"tm": "105900", "prm_netprps_amt": "+1000"},
+                        {"tm": "105400", "prm_netprps_amt": "+900"},
+                    ]
+                }
+            finally:
+                active_calls -= 1
+
+    # 1. Default 0.40s pacing across 4 symbols (with duplicate input deduplicated)
+    rest = _PacingRest()
+    cache = ProgramSupplyCache(ProgramSupplyConfig(), rest_client=rest, sleep=fake_sleep)
+    now = datetime(2026, 12, 24, 1, 59, 0, tzinfo=UTC)
+
+    res = await cache.poll_symbols(["005930", "000660", "A005930", "035420", "005380"], now=now)
+    assert set(res.keys()) == {"005930", "000660", "035420", "005380"}
+    assert max_concurrent_calls == 1
+    assert sleeps == [pytest.approx(0.40), pytest.approx(0.40), pytest.approx(0.40)]
+    assert events == [
+        "call:005930",
+        "sleep:0.40",
+        "call:000660",
+        "sleep:0.40",
+        "call:035420",
+        "sleep:0.40",
+        "call:005380",
+    ]
+
+    # 2. Configurable custom pacing interval (e.g. 0.75s)
+    custom_sleeps: list[float] = []
+
+    async def custom_sleep(delay: float) -> None:
+        custom_sleeps.append(delay)
+
+    cache_custom = ProgramSupplyCache(
+        ProgramSupplyConfig(symbol_poll_pacing_seconds=0.75),
+        rest_client=_PacingRest(),
+        sleep=custom_sleep,
+    )
+    await cache_custom.poll_symbols(["005930", "000660"], now=now)
+    assert custom_sleeps == [pytest.approx(0.75)]
+
+    # 3. Transient HTTP 429 halts remaining symbols in current cycle WITHOUT permanently disabling ka90008
+    rest_429 = _PacingRest(rate_limit_symbol="000660")
+    cache_429 = ProgramSupplyCache(ProgramSupplyConfig(), rest_client=rest_429, sleep=custom_sleep)
+    res_429 = await cache_429.poll_symbols(["005930", "000660", "035420"], now=now)
+    assert list(res_429.keys()) == ["005930"]
+    assert rest_429.called_symbols == ["005930", "000660"]  # Did NOT hammer 035420 after 429!
+
+    # Next cycle after transient 429 recovers cleanly using ka90008 (not permanently disabled)
+    rest_429.rate_limit_symbol = None
+    res_recovered = await cache_429.poll_symbols(
+        ["005930", "000660"],
+        now=now + timedelta(seconds=30),
+    )
+    assert res_recovered["000660"].status == SupplyStatus.AVAILABLE
+    assert res_recovered["000660"].source == "ka90008"
+
+

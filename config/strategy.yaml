@@ -77,6 +77,7 @@ market_regime:
 program_supply:
   enabled: true                          # 종목별 프로그램 순매수 비동기 캐시 활성화 (ka90008 우선, ka90004 폴백)
   poll_interval_seconds: 25.0            # 20~30초 주기 비동기 폴링
+  symbol_poll_pacing_seconds: 0.40       # 종목별 ka90008 순차 호출 최소 간격 (초; HTTP 429 연속 발생 방지)
   fetch_sector_program_detail: false     # ka10010 차익/비차익 상세 조회 (모의서버 빈 문자열 응답 -> 기본 비활성)
   block_on_net_sell_surge: true          # 최근 5분 프로그램 대규모 순매도 전환 시 신규 진입 차단
   net_sell_surge_5m_krw: -1000000000     # 5분 순매수 증감 <= -10억원 시 진입 차단 (0이면 차단 비활성화)

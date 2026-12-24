@@ -187,6 +187,7 @@ class ProgramSupplyConfig(BaseModel):
 
     enabled: bool = True
     poll_interval_seconds: float = Field(default=25.0, ge=5.0, le=300.0)
+    symbol_poll_pacing_seconds: float = Field(default=0.40, ge=0.0, le=10.0)
     fetch_sector_program_detail: bool = False
     block_on_net_sell_surge: bool = True
     net_sell_surge_5m_krw: int = Field(default=-1_000_000_000, le=0)

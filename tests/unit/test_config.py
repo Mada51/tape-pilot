@@ -154,6 +154,7 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.market_regime.proxy_symbol == "069500"
 
     assert strategy.program_supply.enabled is True
+    assert strategy.program_supply.symbol_poll_pacing_seconds == pytest.approx(0.40)
     assert strategy.program_supply.fetch_sector_program_detail is False
     assert strategy.program_supply.block_on_net_sell_surge is True
     assert strategy.program_supply.net_sell_surge_5m_krw == -1_000_000_000

@@ -9,13 +9,15 @@ On API errors, mock-server unsupported responses, or stale data, fails open to
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from tape_pilot.config import ProgramSupplyConfig
+from tape_pilot.kiwoom.exceptions import KiwoomRateLimitError
 from tape_pilot.kiwoom.schemas import normalize_kiwoom_numeric_str, parse_signed_million_krw
 from tape_pilot.models.market import ProgramSupplySnapshot, SupplyStatus
 from tape_pilot.models.symbol import normalize_symbol
@@ -25,6 +27,10 @@ logger = logging.getLogger(__name__)
 KST = timezone(timedelta(hours=9))
 _FIVE_MIN_SECONDS = 300.0
 _MAX_HISTORY_SECONDS = 900.0
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    return isinstance(exc, KiwoomRateLimitError) or "429" in str(exc)
 
 
 def _parse_hhmmss_seconds(raw: Any) -> int | None:
@@ -46,9 +52,13 @@ class ProgramSupplyCache:
         self,
         config: ProgramSupplyConfig | None = None,
         rest_client: Any | None = None,
+        *,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._config = config or ProgramSupplyConfig()
         self._rest_client = rest_client
+        self._sleep = sleep
+        self._poll_lock = asyncio.Lock()
         self._snapshots: dict[str, ProgramSupplySnapshot] = {}
         self._history: dict[str, deque[tuple[datetime, int]]] = {}
         self._last_poll_at: datetime | None = None
@@ -161,57 +171,78 @@ class ProgramSupplyCache:
         *,
         now: datetime | None = None,
     ) -> dict[str, ProgramSupplySnapshot]:
-        """Poll program flow for active watchlist symbols with fail-open UNKNOWN fallback."""
+        """Poll program flow sequentially with configurable per-symbol pacing to avoid HTTP 429 bursts."""
         ts = now or datetime.now(UTC)
-        normalized = [normalize_symbol(s) for s in symbols if normalize_symbol(s)]
+        normalized = list(dict.fromkeys(normalize_symbol(s) for s in symbols if normalize_symbol(s)))
         if not normalized or not self._config.enabled or self._rest_client is None:
             return {}
 
-        self._last_poll_at = ts
-        date_str = ts.astimezone(KST).strftime("%Y%m%d")
-        results: dict[str, ProgramSupplySnapshot] = {}
+        async with self._poll_lock:
+            self._last_poll_at = ts
+            date_str = ts.astimezone(KST).strftime("%Y%m%d")
+            results: dict[str, ProgramSupplySnapshot] = {}
+            pacing = self._config.symbol_poll_pacing_seconds
+            made_request = False
+            rate_limited_hit = False
 
-        # Primary: per-symbol ka90008 (종목시간별프로그램매매추이)
-        missing_for_fallback: list[str] = []
-        if not self._ka90008_unavailable:
-            ka90008_errors = 0
-            for sym in normalized:
-                snap = await self._poll_symbol_ka90008(sym, date_str=date_str, now=ts)
-                if snap is not None:
-                    results[sym] = snap
-                else:
-                    missing_for_fallback.append(sym)
-                    ka90008_errors += 1
-            if ka90008_errors == len(normalized):
-                self._ka90008_unavailable = True
-        else:
-            missing_for_fallback = list(normalized)
-
-        # Fallback: market-wide ka90004 (종목별프로그램매매현황) for symbols not resolved
-        if missing_for_fallback:
-            fallback_map = await self._poll_market_ka90004(
-                set(missing_for_fallback),
-                date_str=date_str,
-                now=ts,
-            )
-            for sym in missing_for_fallback:
-                if sym in fallback_map:
-                    results[sym] = fallback_map[sym]
-                else:
-                    unknown = ProgramSupplySnapshot(
-                        symbol=sym,
-                        status=SupplyStatus.UNKNOWN,
-                        source="fallback",
-                        updated_at=ts,
-                        is_stale=True,
+            # Primary: sequential per-symbol ka90008 (종목시간별프로그램매매추이) with pacing
+            missing_for_fallback: list[str] = []
+            if not self._ka90008_unavailable:
+                ka90008_errors = 0
+                for sym in normalized:
+                    if made_request and pacing > 0.0:
+                        await self._sleep(pacing)
+                    made_request = True
+                    snap, rate_limited = await self._poll_symbol_ka90008(
+                        sym,
+                        date_str=date_str,
+                        now=ts,
                     )
-                    self._snapshots.setdefault(sym, unknown)
-                    results[sym] = unknown
+                    if snap is not None:
+                        results[sym] = snap
+                    elif rate_limited:
+                        rate_limited_hit = True
+                        logger.warning(
+                            "ProgramSupplyCache hit HTTP 429 on ka90008(%s); stopping remaining symbols for this cycle",
+                            sym,
+                        )
+                        break
+                    else:
+                        missing_for_fallback.append(sym)
+                        ka90008_errors += 1
+                if not rate_limited_hit and ka90008_errors == len(normalized):
+                    self._ka90008_unavailable = True
+            else:
+                missing_for_fallback = list(normalized)
 
-            if not fallback_map and not results:
-                self._log_unavailable_once("both ka90008 and ka90004 returned no program flow data")
+            # Fallback: market-wide ka90004 (종목별프로그램매매현황) for non-429 unresolved symbols
+            if missing_for_fallback and not rate_limited_hit:
+                fallback_map = await self._poll_market_ka90004(
+                    set(missing_for_fallback),
+                    date_str=date_str,
+                    now=ts,
+                    made_prior_request=made_request,
+                )
+                for sym in missing_for_fallback:
+                    if sym in fallback_map:
+                        results[sym] = fallback_map[sym]
+                    else:
+                        unknown = ProgramSupplySnapshot(
+                            symbol=sym,
+                            status=SupplyStatus.UNKNOWN,
+                            source="fallback",
+                            updated_at=ts,
+                            is_stale=True,
+                        )
+                        self._snapshots.setdefault(sym, unknown)
+                        results[sym] = unknown
 
-        return results
+                if not fallback_map and not results:
+                    self._log_unavailable_once(
+                        "both ka90008 and ka90004 returned no program flow data"
+                    )
+
+            return results
 
     async def _poll_symbol_ka90008(
         self,
@@ -219,7 +250,7 @@ class ProgramSupplyCache:
         *,
         date_str: str,
         now: datetime,
-    ) -> ProgramSupplySnapshot | None:
+    ) -> tuple[ProgramSupplySnapshot | None, bool]:
         try:
             data = await self._rest_client.get_symbol_program_trend(
                 symbol=symbol,
@@ -227,12 +258,14 @@ class ProgramSupplyCache:
                 amt_qty_tp="1",
             )
         except Exception as exc:
+            if _is_rate_limit_error(exc):
+                return None, True
             self._log_unavailable_once(f"ka90008({symbol}) error: {exc}")
-            return None
+            return None, False
 
         rows = data.get("stk_tm_prm_trde_trnsn") if isinstance(data, dict) else None
         if not isinstance(rows, list) or not rows:
-            return None
+            return None, False
 
         # Each row carries cumulative program net buy in million KRW (백만원 -> x 1,000,000 KRW).
         # Kiwoom returns up to ~200 rows descending by `tm` (HHmmss), sometimes with double signs ('--16').
@@ -248,7 +281,7 @@ class ProgramSupplyCache:
             parsed_rows.append((tm_sec, net_krw, row))
 
         if not parsed_rows:
-            return None
+            return None, False
 
         # Identify the newest row (highest `tm`, breaking ties by earliest index since Kiwoom is desc)
         latest_idx = 0
@@ -314,14 +347,17 @@ class ProgramSupplyCache:
         ):
             arb_krw, non_arb_krw = await self._try_fetch_ka10010(symbol)
 
-        return self.record_observation(
-            symbol=symbol,
-            program_net_buy_krw=latest_net_krw,
-            non_arb_net_buy_krw=non_arb_krw,
-            arb_net_buy_krw=arb_krw,
-            program_delta_5m_krw=delta_5m,
-            source="ka90008",
-            now=now,
+        return (
+            self.record_observation(
+                symbol=symbol,
+                program_net_buy_krw=latest_net_krw,
+                non_arb_net_buy_krw=non_arb_krw,
+                arb_net_buy_krw=arb_krw,
+                program_delta_5m_krw=delta_5m,
+                source="ka90008",
+                now=now,
+            ),
+            False,
         )
 
     async def _try_fetch_ka10010(self, symbol: str) -> tuple[int | None, int | None]:
@@ -350,11 +386,17 @@ class ProgramSupplyCache:
         *,
         date_str: str,
         now: datetime,
+        made_prior_request: bool = False,
     ) -> dict[str, ProgramSupplySnapshot]:
         matched: dict[str, ProgramSupplySnapshot] = {}
+        pacing = self._config.symbol_poll_pacing_seconds
+        made_request = made_prior_request
         for market_tp in ("P00101", "P10102"):
             if len(matched) == len(target_symbols):
                 break
+            if made_request and pacing > 0.0:
+                await self._sleep(pacing)
+            made_request = True
             try:
                 data = await self._rest_client.get_program_trading_status(
                     date=date_str,
@@ -362,6 +404,12 @@ class ProgramSupplyCache:
                     stex_tp="1",
                 )
             except Exception as exc:
+                if _is_rate_limit_error(exc):
+                    logger.warning(
+                        "ProgramSupplyCache hit HTTP 429 on ka90004(%s); stopping fallback for this cycle",
+                        market_tp,
+                    )
+                    break
                 self._log_unavailable_once(f"ka90004({market_tp}) error: {exc}")
                 continue
 
