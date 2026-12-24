@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>tape-pilot | KRX 실시간 단타 모니터링</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Panel 1: Top Status Bar -->
+    <header class="status-bar" aria-label="봇 상태 요약">
+      <div class="status-left">
+        <div class="brand">
+          <span class="brand-dot" id="sse-dot" title="SSE 연결 상태"></span>
+          <h1>tape-pilot</h1>
+          <span class="badge badge-mode" id="badge-mode">-</span>
+          <span class="badge badge-preset" id="badge-preset">-</span>
+        </div>
+        <div class="status-meta">
+          <span class="meta-chip" id="ws-status">WS: 확인 중</span>
+          <span class="meta-chip" id="active-conditions">조건식: -</span>
+          <span class="meta-chip" id="llm-info">LLM: -</span>
+          <span class="meta-chip" id="circuit-breaker">서킷브레이커: 정상</span>
+        </div>
+      </div>
+
+      <div class="status-metrics">
+        <div class="metric-box">
+          <span class="metric-label">가용 예수금</span>
+          <strong class="metric-value num" id="metric-cash">-</strong>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">당일 실현손익</span>
+          <strong class="metric-value num" id="metric-realized">-</strong>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">평가손익</span>
+          <strong class="metric-value num" id="metric-unrealized">-</strong>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">당일 수익률</span>
+          <strong class="metric-value num" id="metric-return">-</strong>
+        </div>
+      </div>
+    </header>
+
+    <!-- Panel 5: Manual Control Bar -->
+    <section class="control-bar" aria-label="수동 제어">
+      <div class="control-buttons">
+        <button type="button" id="btn-pause-buys" class="btn btn-warning">
+          신규 매수 일시정지
+        </button>
+        <button type="button" id="btn-panic-close" class="btn btn-danger">
+          전량 긴급 시장가 청산 (Panic Close)
+        </button>
+        <button type="button" id="btn-export-csv" class="btn btn-secondary">
+          당일 CSV 일지 즉시 내보내기
+        </button>
+      </div>
+      <div class="control-meta">
+        <span id="summary-inline" class="summary-inline num">거래 0건 · 승률 0.0% · 평균지연 0ms</span>
+        <span id="last-updated" class="last-updated num">갱신 대기 중</span>
+      </div>
+    </section>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Main Dashboard Grid -->
+    <main class="main-grid">
+      <!-- Panel 2: Real-time Watchlist Table -->
+      <section class="panel panel-watchlist">
+        <div class="panel-header">
+          <h2>실시간 감시 종목 (Watchlist)</h2>
+          <span class="panel-count" id="watchlist-count">0종목</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>종목</th>
+                <th class="num">편입경과</th>
+                <th class="num">현재가</th>
+                <th class="num">VWAP 괴리</th>
+                <th class="num">잔량비(5)</th>
+                <th class="num">10s 매수비중</th>
+                <th class="num">체결강도</th>
+                <th class="num">틱 가속도</th>
+                <th>최근 트리거 / 차단 상태</th>
+              </tr>
+            </thead>
+            <tbody id="watchlist-tbody">
+              <tr>
+                <td colspan="9" class="empty-cell">감시 종목 수신 대기 중...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Panel 3: Open Positions Cards -->
+      <section class="panel panel-positions">
+        <div class="panel-header">
+          <h2>현재 보유 포지션</h2>
+          <span class="panel-count" id="positions-count">0종목</span>
+        </div>
+        <div id="positions-container" class="positions-grid">
+          <div class="empty-card">현재 보유 중인 포지션이 없습니다.</div>
+        </div>
+      </section>
+
+      <!-- Panel 4: LLM Decision Timeline -->
+      <section class="panel panel-decisions">
+        <div class="panel-header">
+          <h2>LLM 의사결정 타임라인</h2>
+          <span class="panel-count" id="decisions-count">0건</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>시각</th>
+                <th>종목</th>
+                <th>트리거</th>
+                <th>판단</th>
+                <th class="num">신뢰도</th>
+                <th class="num">지연(ms)</th>
+                <th>리스크 검증</th>
+                <th>LLM 판단 근거 (reason)</th>
+              </tr>
+            </thead>
+            <tbody id="decisions-tbody">
+              <tr>
+                <td colspan="8" class="empty-cell">LLM 의사결정 이력이 아직 없습니다.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

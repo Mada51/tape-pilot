@@ -1,0 +1,298 @@
+"""Deterministic pre-trade RiskManager gating all LLM BUY/SELL decisions."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, time, timedelta, timezone
+
+from pydantic import BaseModel
+
+from tape_pilot.config import StrategyConfig
+from tape_pilot.models.decision import ActionType, LLMDecision, OrderType
+from tape_pilot.models.krx_tick import round_to_tick
+from tape_pilot.models.market import ExchangeType, FeatureSnapshot
+from tape_pilot.models.order import (
+    CloseReason,
+    OrderIntent,
+    OrderSide,
+    Position,
+    PositionState,
+)
+from tape_pilot.models.symbol import normalize_symbol
+
+logger = logging.getLogger(__name__)
+_KST = timezone(timedelta(hours=9))
+
+
+class RiskCheckResult(BaseModel):
+    """Outcome of RiskManager validation recorded in SQLite `llm_decisions`."""
+
+    approved: bool
+    reject_reason: str | None = None
+    intent: OrderIntent | None = None
+
+
+class RiskManager:
+    """Hard deterministic pre-trade safety layer overriding LLM suggestions whenever unsafe.
+
+    Enforces:
+    1. Active preset confidence floor (aggressive 0.60 / neutral 0.70 / conservative 0.80)
+    2. Max concurrent positions (default 3) & per-symbol allocation clamping (default 20%)
+    3. Daily cumulative loss circuit breaker (default -5.0%; blocks BUY, allows SELL)
+    4. KRX entry trading window (09:02 ~ 15:15) and EOD force-close check (15:18)
+    5. Per-symbol duplicate position / pending buy lock
+    6. 2023 KRX tick-size rounding & >= 1 share / min order amount guard
+    """
+
+    def __init__(self, strategy: StrategyConfig) -> None:
+        self._strategy = strategy
+
+    @property
+    def strategy(self) -> StrategyConfig:
+        return self._strategy
+
+    def clamp_take_profit_pct(self, proposed_pct: float | None) -> float:
+        risk = self._strategy.risk
+        base = (
+            proposed_pct
+            if proposed_pct is not None and proposed_pct > 0
+            else self._strategy.active_preset.default_take_profit_pct
+        )
+        return round(min(risk.max_take_profit_pct, max(risk.min_take_profit_pct, base)), 4)
+
+    def clamp_stop_loss_pct(self, proposed_pct: float | None) -> float:
+        risk = self._strategy.risk
+        base = (
+            proposed_pct
+            if proposed_pct is not None and proposed_pct > 0
+            else self._strategy.active_preset.default_stop_loss_pct
+        )
+        return round(min(risk.max_stop_loss_pct, max(risk.min_stop_loss_pct, base)), 4)
+
+    def is_circuit_breaker_tripped(
+        self,
+        *,
+        daily_realized_pnl_krw: float,
+        total_equity_krw: int,
+        daily_unrealized_pnl_krw: float = 0.0,
+    ) -> tuple[bool, float]:
+        """Return `(is_tripped, daily_pnl_pct)` against `risk.daily_max_loss_pct`."""
+        if total_equity_krw <= 0:
+            return False, 0.0
+        total_pnl = daily_realized_pnl_krw + daily_unrealized_pnl_krw
+        pnl_pct = (total_pnl / total_equity_krw) * 100.0
+        return pnl_pct <= self._strategy.risk.daily_max_loss_pct, round(pnl_pct, 3)
+
+    def is_eod_force_close_time(self, now_kst: time | None = None) -> bool:
+        """Return True at or after KRX EOD force-close cutoff (default 15:18)."""
+        current = now_kst or datetime.now(_KST).time()
+        return current >= self._strategy.risk.force_close
+
+    def evaluate_decision(
+        self,
+        *,
+        decision: LLMDecision,
+        snapshot: FeatureSnapshot,
+        available_cash_krw: int,
+        total_equity_krw: int,
+        daily_realized_pnl_krw: float,
+        open_positions: dict[str, Position],
+        pending_buy_symbols: set[str] | None = None,
+        daily_unrealized_pnl_krw: float = 0.0,
+        now_kst: time | None = None,
+        decision_id: int | None = None,
+    ) -> RiskCheckResult:
+        """Validate an LLMDecision and return either a reject reason or a risk-approved OrderIntent."""
+        if decision.action == ActionType.HOLD:
+            return RiskCheckResult(approved=False, reject_reason="action_hold")
+
+        symbol = normalize_symbol(snapshot.symbol)
+        min_conf = self._strategy.active_preset.min_confidence
+        if decision.confidence < min_conf:
+            reason = (
+                f"confidence_below_preset({decision.confidence:.2f}<{min_conf:.2f}, "
+                f"preset={self._strategy.preset.value})"
+            )
+            logger.info("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
+
+        if decision.action == ActionType.SELL:
+            return self._evaluate_sell(
+                symbol=symbol,
+                decision=decision,
+                snapshot=snapshot,
+                open_positions=open_positions,
+                decision_id=decision_id,
+            )
+
+        return self._evaluate_buy(
+            symbol=symbol,
+            decision=decision,
+            snapshot=snapshot,
+            available_cash_krw=available_cash_krw,
+            total_equity_krw=total_equity_krw,
+            daily_realized_pnl_krw=daily_realized_pnl_krw,
+            daily_unrealized_pnl_krw=daily_unrealized_pnl_krw,
+            open_positions=open_positions,
+            pending_buy_symbols=pending_buy_symbols or set(),
+            now_kst=now_kst,
+            decision_id=decision_id,
+        )
+
+    def _evaluate_sell(
+        self,
+        *,
+        symbol: str,
+        decision: LLMDecision,
+        snapshot: FeatureSnapshot,
+        open_positions: dict[str, Position],
+        decision_id: int | None,
+    ) -> RiskCheckResult:
+        # Circuit breaker and entry window NEVER block closing an existing position!
+        pos = open_positions.get(symbol)
+        if pos is None:
+            return RiskCheckResult(approved=False, reject_reason="no_open_position_to_sell")
+        if pos.state != PositionState.OPEN:
+            return RiskCheckResult(
+                approved=False,
+                reject_reason=f"position_already_{pos.state.value.lower()}",
+            )
+
+        expected_price = (
+            snapshot.orderbook.best_bid
+            or snapshot.price_context.last_price
+            or int(round(pos.entry_avg_price))
+        )
+        if expected_price <= 0:
+            return RiskCheckResult(approved=False, reject_reason="invalid_reference_price")
+
+        if decision.order_type == OrderType.LIMIT:
+            raw_limit = decision.limit_price if decision.limit_price > 0 else expected_price
+            limit_price = round_to_tick(raw_limit, mode="ceil")
+        else:
+            limit_price = 0
+
+        intent = OrderIntent(
+            symbol=symbol,
+            side=OrderSide.SELL,
+            order_type=decision.order_type,
+            quantity=pos.quantity,
+            limit_price=limit_price,
+            expected_price=expected_price,
+            exchange=ExchangeType.KRX,
+            detection_source=pos.detection_source,
+            decision_id=decision_id,
+            close_reason=CloseReason.LLM_SELL,
+            reason=decision.reason,
+        )
+        return RiskCheckResult(approved=True, intent=intent)
+
+    def _evaluate_buy(
+        self,
+        *,
+        symbol: str,
+        decision: LLMDecision,
+        snapshot: FeatureSnapshot,
+        available_cash_krw: int,
+        total_equity_krw: int,
+        daily_realized_pnl_krw: float,
+        daily_unrealized_pnl_krw: float,
+        open_positions: dict[str, Position],
+        pending_buy_symbols: set[str],
+        now_kst: time | None,
+        decision_id: int | None,
+    ) -> RiskCheckResult:
+        risk = self._strategy.risk
+
+        # Gate 2: Daily loss circuit breaker
+        tripped, pnl_pct = self.is_circuit_breaker_tripped(
+            daily_realized_pnl_krw=daily_realized_pnl_krw,
+            daily_unrealized_pnl_krw=daily_unrealized_pnl_krw,
+            total_equity_krw=total_equity_krw,
+        )
+        if tripped:
+            reason = f"daily_loss_circuit_breaker({pnl_pct:.2f}%<={risk.daily_max_loss_pct:.2f}%)"
+            logger.warning("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
+
+        # Gate 3: KRX entry window (09:02 ~ 15:15)
+        current_kst = now_kst or datetime.now(_KST).time()
+        if not (risk.entry_start <= current_kst <= risk.entry_end):
+            reason = (
+                f"outside_entry_hours({current_kst.strftime('%H:%M')} not in "
+                f"{risk.entry_start_time}~{risk.entry_end_time})"
+            )
+            logger.info("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
+
+        # Gate 4: Duplicate holding / pending buy lock
+        norm_pending = {normalize_symbol(s) for s in pending_buy_symbols}
+        if symbol in open_positions or symbol in norm_pending:
+            reason = "duplicate_position_or_pending_buy"
+            logger.info("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
+
+        # Gate 5: Max concurrent positions (open + pending buys)
+        active_slots = len(open_positions) + len(norm_pending - set(open_positions.keys()))
+        if active_slots >= risk.max_positions:
+            reason = f"max_positions_reached({active_slots}>={risk.max_positions})"
+            logger.info("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
+
+        # Gate 6: Allocation clamping, KRX tick rounding, and >= 1 share sizing
+        if available_cash_krw <= 0:
+            return RiskCheckResult(approved=False, reject_reason="insufficient_available_cash")
+
+        effective_alloc = min(decision.allocation_pct, risk.max_allocation_pct)
+        if effective_alloc <= 0.0:
+            return RiskCheckResult(approved=False, reject_reason="zero_allocation_pct")
+
+        equity_base = total_equity_krw if total_equity_krw > 0 else available_cash_krw
+        budget_krw = min(int(equity_base * effective_alloc), available_cash_krw)
+
+        expected_price = snapshot.orderbook.best_ask or snapshot.price_context.last_price
+        if expected_price <= 0:
+            return RiskCheckResult(approved=False, reject_reason="invalid_reference_price")
+
+        if decision.order_type == OrderType.LIMIT:
+            raw_limit = decision.limit_price if decision.limit_price > 0 else expected_price
+            limit_price = round_to_tick(raw_limit, mode="floor")
+            sizing_price = limit_price
+        else:
+            limit_price = 0
+            sizing_price = expected_price
+
+        qty = budget_krw // sizing_price
+        if qty < 1:
+            reason = f"quantity_below_one_share(budget={budget_krw}, price={sizing_price})"
+            logger.info("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
+
+        order_amount = qty * sizing_price
+        if order_amount < risk.min_order_amount_krw:
+            reason = (
+                f"below_min_order_amount({order_amount}<{risk.min_order_amount_krw})"
+            )
+            logger.info("[%s] Risk rejected: %s", symbol, reason)
+            return RiskCheckResult(approved=False, reject_reason=reason)
+
+        clamped_tp = self.clamp_take_profit_pct(decision.take_profit_pct)
+        clamped_sl = self.clamp_stop_loss_pct(decision.stop_loss_pct)
+        trailing = risk.trailing_stop_pct if risk.trailing_stop_enabled else None
+
+        intent = OrderIntent(
+            symbol=symbol,
+            side=OrderSide.BUY,
+            order_type=decision.order_type,
+            quantity=qty,
+            limit_price=limit_price,
+            expected_price=expected_price,
+            exchange=ExchangeType.KRX,
+            take_profit_pct=clamped_tp,
+            stop_loss_pct=clamped_sl,
+            trailing_stop_pct=trailing,
+            detection_source=snapshot.detection_source,
+            decision_id=decision_id,
+            reason=decision.reason,
+        )
+        return RiskCheckResult(approved=True, intent=intent)

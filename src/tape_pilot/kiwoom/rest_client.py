@@ -1,0 +1,396 @@
+"""Async Kiwoom REST API client with OAuth, priority rate limiting, and KRX enforcement."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import httpx
+
+from tape_pilot.kiwoom.auth import KiwoomAuthManager
+from tape_pilot.kiwoom.exceptions import (
+    KiwoomAPIError,
+    KiwoomOrderError,
+    KiwoomRateLimitError,
+    UnsupportedExchangeError,
+)
+from tape_pilot.kiwoom.rate_limiter import PriorityTokenBucketLimiter, RequestPriority
+from tape_pilot.kiwoom.schemas import (
+    PATH_ACCOUNT,
+    PATH_ORDER,
+    PATH_RANKING,
+    TR_ACCOUNT_DEPOSIT,
+    TR_ACCOUNT_HOLDINGS,
+    TR_ORDER_AMEND,
+    TR_ORDER_BUY,
+    TR_ORDER_CANCEL,
+    TR_ORDER_SELL,
+    TR_ORDERABLE_CASH,
+    TR_RANKING_TRADING_VALUE,
+    OrderResponse,
+    build_account_deposit_payload,
+    build_account_holdings_payload,
+    build_amend_order_payload,
+    build_cancel_order_payload,
+    build_orderable_cash_payload,
+    build_place_order_payload,
+    build_trading_value_ranking_payload,
+    is_success_return_code,
+    parse_account_summary,
+    parse_order_response,
+)
+from tape_pilot.models.decision import OrderType
+from tape_pilot.models.krx_tick import is_valid_tick_price
+from tape_pilot.models.market import ExchangeType
+from tape_pilot.models.order import AccountSummary
+
+logger = logging.getLogger(__name__)
+
+
+class KiwoomRESTClient:
+    """Async REST client for Kiwoom OpenAPI (mock/live selectable via base_url)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        auth: KiwoomAuthManager,
+        rate_limiter: PriorityTokenBucketLimiter,
+        krx_only: bool = True,
+        timeout_seconds: float = 10.0,
+        max_429_retries: int = 3,
+        retry_base_seconds: float = 0.5,
+        http_client: httpx.AsyncClient | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._auth = auth
+        self._rate_limiter = rate_limiter
+        self._krx_only = krx_only
+        self._timeout = timeout_seconds
+        self._max_429_retries = max_429_retries
+        self._retry_base_seconds = retry_base_seconds
+        self._external_client = http_client
+        self._owned_client: httpx.AsyncClient | None = None
+        self._sleep = sleep
+
+    async def __aenter__(self) -> KiwoomRESTClient:
+        await self._get_client()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._external_client is not None:
+            return self._external_client
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.AsyncClient(
+                base_url=self._base_url,
+                timeout=self._timeout,
+            )
+        return self._owned_client
+
+    async def close(self) -> None:
+        """Close internally owned httpx client."""
+        if self._owned_client is not None and not self._owned_client.is_closed:
+            await self._owned_client.aclose()
+            self._owned_client = None
+
+    def _validate_exchange(self, exchange: ExchangeType | str) -> ExchangeType:
+        try:
+            resolved = ExchangeType(str(exchange).upper())
+        except ValueError as exc:
+            raise UnsupportedExchangeError(
+                f"Exchange {exchange!r} is not supported; Kiwoom paper trading requires KRX only"
+            ) from exc
+        if self._krx_only and resolved != ExchangeType.KRX:
+            raise UnsupportedExchangeError(
+                f"Exchange {resolved.value} is blocked; only KRX is allowed"
+            )
+        return resolved
+
+    def _validate_limit_price(self, order_type: OrderType, price: int) -> None:
+        if order_type == OrderType.LIMIT:
+            if price <= 0:
+                raise KiwoomOrderError("Limit order price must be > 0")
+            if not is_valid_tick_price(price):
+                raise KiwoomOrderError(f"Limit price {price} violates 2023 KRX tick size rules")
+
+    async def request(
+        self,
+        *,
+        api_id: str,
+        path: str,
+        payload: dict[str, Any],
+        priority: RequestPriority = RequestPriority.NORMAL,
+        cont_yn: str = "N",
+        next_key: str = "",
+    ) -> dict[str, Any]:
+        """Execute a rate-limited, authenticated Kiwoom REST POST request."""
+        client = await self._get_client()
+        url = path if client.base_url.host else f"{self._base_url}{path}"
+
+        auth_retried = False
+        rate_retry = 0
+
+        while True:
+            await self._rate_limiter.acquire(priority)
+            token = await self._auth.get_token()
+            headers = {
+                "api-id": api_id,
+                "authorization": f"Bearer {token}",
+                "Content-Type": "application/json;charset=UTF-8",
+            }
+            if cont_yn == "Y":
+                headers["cont-yn"] = "Y"
+                headers["next-key"] = next_key
+
+            try:
+                response = await client.post(url, json=payload, headers=headers)
+            except httpx.HTTPError as exc:
+                raise KiwoomAPIError(
+                    f"HTTP transport error on TR {api_id}: {exc}",
+                    api_id=api_id,
+                ) from exc
+
+            if response.status_code == 401 and not auth_retried:
+                logger.warning("Kiwoom REST 401 on %s; refreshing OAuth token and retrying", api_id)
+                self._auth.invalidate(expected_token=token)
+                auth_retried = True
+                continue
+
+            if response.status_code == 429:
+                if rate_retry >= self._max_429_retries:
+                    raise KiwoomRateLimitError(
+                        f"Kiwoom REST 429 rate limit exhausted on TR {api_id}"
+                    )
+                retry_after = response.headers.get("Retry-After")
+                if retry_after and retry_after.replace(".", "", 1).isdigit():
+                    delay = float(retry_after)
+                else:
+                    delay = self._retry_base_seconds * (2**rate_retry)
+                rate_retry += 1
+                logger.warning(
+                    "Kiwoom REST 429 on %s; backing off %.2fs (attempt %d/%d)",
+                    api_id,
+                    delay,
+                    rate_retry,
+                    self._max_429_retries,
+                )
+                await self._sleep(delay)
+                continue
+
+            if response.status_code >= 400:
+                raise KiwoomAPIError(
+                    f"Kiwoom REST HTTP {response.status_code} on TR {api_id}",
+                    api_id=api_id,
+                    status_code=response.status_code,
+                )
+
+            try:
+                data: dict[str, Any] = response.json()
+            except ValueError as exc:
+                raise KiwoomAPIError(
+                    f"Invalid JSON response on TR {api_id}",
+                    api_id=api_id,
+                    status_code=response.status_code,
+                ) from exc
+
+            return_code = data.get("return_code")
+            if return_code is not None and not is_success_return_code(return_code):
+                raise KiwoomAPIError(
+                    f"Kiwoom TR {api_id} rejected (code={return_code}): {data.get('return_msg', '')}",
+                    api_id=api_id,
+                    status_code=response.status_code,
+                    return_code=return_code,
+                )
+
+            return data
+
+    async def place_buy_order(
+        self,
+        *,
+        symbol: str,
+        quantity: int,
+        order_type: OrderType = OrderType.MARKET,
+        price: int = 0,
+        exchange: ExchangeType | str = ExchangeType.KRX,
+    ) -> OrderResponse:
+        """Place a KRX buy order (TR: kt10000)."""
+        if quantity <= 0:
+            raise KiwoomOrderError(f"Order quantity must be > 0, got {quantity}")
+        resolved_exchange = self._validate_exchange(exchange)
+        self._validate_limit_price(order_type, price)
+
+        payload = build_place_order_payload(
+            symbol=symbol,
+            quantity=quantity,
+            order_type=order_type,
+            price=price,
+            exchange=resolved_exchange,
+        )
+        data = await self.request(
+            api_id=TR_ORDER_BUY,
+            path=PATH_ORDER,
+            payload=payload,
+            priority=RequestPriority.HIGH,
+        )
+        return parse_order_response(data)
+
+    async def place_sell_order(
+        self,
+        *,
+        symbol: str,
+        quantity: int,
+        order_type: OrderType = OrderType.MARKET,
+        price: int = 0,
+        exchange: ExchangeType | str = ExchangeType.KRX,
+    ) -> OrderResponse:
+        """Place a KRX sell order (TR: kt10001)."""
+        if quantity <= 0:
+            raise KiwoomOrderError(f"Order quantity must be > 0, got {quantity}")
+        resolved_exchange = self._validate_exchange(exchange)
+        self._validate_limit_price(order_type, price)
+
+        payload = build_place_order_payload(
+            symbol=symbol,
+            quantity=quantity,
+            order_type=order_type,
+            price=price,
+            exchange=resolved_exchange,
+        )
+        data = await self.request(
+            api_id=TR_ORDER_SELL,
+            path=PATH_ORDER,
+            payload=payload,
+            priority=RequestPriority.HIGH,
+        )
+        return parse_order_response(data)
+
+    async def amend_order(
+        self,
+        *,
+        orig_order_no: str,
+        symbol: str,
+        quantity: int,
+        price: int,
+        exchange: ExchangeType | str = ExchangeType.KRX,
+    ) -> OrderResponse:
+        """Amend an existing KRX order (TR: kt10002)."""
+        if not orig_order_no.strip():
+            raise KiwoomOrderError("orig_order_no is required for amend_order")
+        if quantity <= 0:
+            raise KiwoomOrderError(f"Amend quantity must be > 0, got {quantity}")
+        resolved_exchange = self._validate_exchange(exchange)
+        self._validate_limit_price(OrderType.LIMIT, price)
+
+        payload = build_amend_order_payload(
+            orig_order_no=orig_order_no,
+            symbol=symbol,
+            quantity=quantity,
+            price=price,
+            exchange=resolved_exchange,
+        )
+        data = await self.request(
+            api_id=TR_ORDER_AMEND,
+            path=PATH_ORDER,
+            payload=payload,
+            priority=RequestPriority.HIGH,
+        )
+        return parse_order_response(data)
+
+    async def cancel_order(
+        self,
+        *,
+        orig_order_no: str,
+        symbol: str,
+        quantity: int = 0,
+        exchange: ExchangeType | str = ExchangeType.KRX,
+    ) -> OrderResponse:
+        """Cancel an existing KRX order (TR: kt10003). quantity=0 cancels remaining qty."""
+        if not orig_order_no.strip():
+            raise KiwoomOrderError("orig_order_no is required for cancel_order")
+        if quantity < 0:
+            raise KiwoomOrderError(f"Cancel quantity must be >= 0, got {quantity}")
+        resolved_exchange = self._validate_exchange(exchange)
+
+        payload = build_cancel_order_payload(
+            orig_order_no=orig_order_no,
+            symbol=symbol,
+            quantity=quantity,
+            exchange=resolved_exchange,
+        )
+        data = await self.request(
+            api_id=TR_ORDER_CANCEL,
+            path=PATH_ORDER,
+            payload=payload,
+            priority=RequestPriority.HIGH,
+        )
+        return parse_order_response(data)
+
+    async def get_account_summary(self, *, qry_tp: str = "2") -> AccountSummary:
+        """Query account deposit & cash summary (TR: kt00001)."""
+        data = await self.request(
+            api_id=TR_ACCOUNT_DEPOSIT,
+            path=PATH_ACCOUNT,
+            payload=build_account_deposit_payload(qry_tp=qry_tp),
+            priority=RequestPriority.NORMAL,
+        )
+        return parse_account_summary(data)
+
+    async def get_account_holdings(
+        self,
+        *,
+        qry_tp: str = "1",
+        exchange: ExchangeType | str = ExchangeType.KRX,
+    ) -> dict[str, Any]:
+        """Query account holdings & evaluation balance (TR: kt00018)."""
+        resolved_exchange = self._validate_exchange(exchange)
+        return await self.request(
+            api_id=TR_ACCOUNT_HOLDINGS,
+            path=PATH_ACCOUNT,
+            payload=build_account_holdings_payload(qry_tp=qry_tp, exchange=resolved_exchange),
+            priority=RequestPriority.NORMAL,
+        )
+
+    async def get_orderable_cash(
+        self,
+        *,
+        symbol: str,
+        order_type: OrderType = OrderType.MARKET,
+        price: int = 0,
+    ) -> AccountSummary:
+        """Query orderable cash for a target symbol (TR: kt00010)."""
+        data = await self.request(
+            api_id=TR_ORDERABLE_CASH,
+            path=PATH_ACCOUNT,
+            payload=build_orderable_cash_payload(
+                symbol=symbol,
+                order_type=order_type,
+                price=price,
+            ),
+            priority=RequestPriority.NORMAL,
+        )
+        return parse_account_summary(data)
+
+    async def get_trading_value_ranking(
+        self,
+        *,
+        mrkt_tp: str = "000",
+        mang_stk_incls: str = "0",
+        stex_tp: str = "1",
+    ) -> dict[str, Any]:
+        """Query top trading value stocks ranking (TR: ka10032)."""
+        return await self.request(
+            api_id=TR_RANKING_TRADING_VALUE,
+            path=PATH_RANKING,
+            payload=build_trading_value_ranking_payload(
+                mrkt_tp=mrkt_tp,
+                mang_stk_incls=mang_stk_incls,
+                stex_tp=stex_tp,
+            ),
+            priority=RequestPriority.LOW,
+        )

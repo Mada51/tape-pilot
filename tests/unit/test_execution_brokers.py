@@ -1,0 +1,356 @@
+"""Unit tests for KiwoomBroker (startup reconcile, partial fills, LIMIT timeout cancel) and ReplayPaperBroker (slippage & fees)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime
+
+import httpx
+import pytest
+
+from tape_pilot.config import StrategyConfig
+from tape_pilot.execution import KiwoomBroker, ReplayPaperBroker
+from tape_pilot.kiwoom import KiwoomAuthManager, KiwoomRESTClient, PriorityTokenBucketLimiter
+from tape_pilot.models import (
+    BalanceEvent,
+    CloseReason,
+    FillEvent,
+    OrderbookLevel,
+    OrderbookSnapshot,
+    OrderIntent,
+    OrderRecord,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Position,
+    PositionState,
+)
+from tape_pilot.risk import PositionMonitor
+
+
+@pytest.mark.asyncio
+async def test_kiwoom_broker_startup_reconcile_partial_fills_and_closing_sync() -> None:
+    strategy = StrategyConfig()
+    monitor = PositionMonitor(strategy)
+    rest_calls: list[tuple[str, dict[str, object]]] = []
+    ord_counter = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal ord_counter
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(200, json={"return_code": 0, "token": "tok", "expires_in": 3600})
+        api_id = request.headers["api-id"]
+        body = json.loads(request.content.decode("utf-8"))
+        rest_calls.append((api_id, body))
+
+        if api_id == "kt00001":
+            return httpx.Response(200, json={"return_code": 0, "entr": "10000000", "ord_alow_amt": "9500000"})
+        if api_id == "kt00018":
+            return httpx.Response(
+                200,
+                json={
+                    "return_code": 0,
+                    "acnt_evlt_remn_indv_tot": [
+                        {"stk_cd": "A035420", "rmnd_qty": "0005", "pur_pric": "+200000", "cur_prc": "+202000"}
+                    ],
+                },
+            )
+        if api_id in ("kt10000", "kt10001"):
+            ord_counter += 1
+            return httpx.Response(200, json={"return_code": 0, "ord_no": f"ORD-{ord_counter}", "dmst_stex_tp": "KRX"})
+        return httpx.Response(200, json={"return_code": 0, "ord_no": "ORD-CANCEL"})
+
+    async with httpx.AsyncClient(
+        base_url="https://mockapi.kiwoom.com",
+        transport=httpx.MockTransport(handler),
+    ) as http:
+        limiter = PriorityTokenBucketLimiter(rate_per_sec=100.0, capacity=20)
+        rest = KiwoomRESTClient(
+            base_url="https://mockapi.kiwoom.com",
+            auth=KiwoomAuthManager(base_url="https://mockapi.kiwoom.com", app_key="k", app_secret="s", http_client=http),
+            rate_limiter=limiter,
+            http_client=http,
+        )
+        broker = KiwoomBroker(strategy=strategy, rest_client=rest, position_monitor=monitor)
+
+        fills_seen: list[tuple[OrderRecord, FillEvent]] = []
+        closed_seen: list[Position] = []
+
+        async def _on_fill(order: OrderRecord, fill: FillEvent) -> None:
+            fills_seen.append((order, fill))
+
+        async def _on_closed(pos: Position) -> None:
+            closed_seen.append(pos)
+
+        broker.on_fill(_on_fill)
+        broker.on_position_closed(_on_closed)
+
+        # 1. Startup reconcile syncs kt00001 cash & kt00018 pre-existing holding (A035420 -> 035420)
+        summary, positions = await broker.reconcile_on_startup()
+        assert summary.orderable_cash_krw == 9_500_000
+        assert "035420" in positions
+        assert positions["035420"].quantity == 5
+        assert positions["035420"].highest_price == pytest.approx(202_000.0)
+
+        # 2. Submit MARKET BUY for 10 shares of 005930 -> ord_uv="" & KRX fixed
+        buy_order = await broker.submit_order(
+            OrderIntent(
+                symbol="A005930",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=10,
+                expected_price=70_000,
+                take_profit_pct=1.5,
+                stop_loss_pct=0.8,
+                detection_source="condition:TAPE_EARLY_BREAK",
+            )
+        )
+        assert buy_order.kiwoom_ord_no == "ORD-1"
+        assert "005930" in broker.pending_buy_symbols
+        kt10000_body = next(body for api_id, body in rest_calls if api_id == "kt10000")
+        assert kt10000_body["dmst_stex_tp"] == "KRX"
+        assert kt10000_body["trde_tp"] == "3"
+        assert kt10000_body["ord_uv"] == ""
+
+        # 3. WS 00 partial buy fill #1 (4 @ 70,000) then fill #2 (6 @ 70,200) -> weighted avg 70,120.0
+        await broker.handle_fill_event(
+            FillEvent(
+                kiwoom_ord_no="ORD-1",
+                symbol="A005930",
+                side=OrderSide.BUY,
+                order_qty=10,
+                unfilled_qty=6,
+                exec_price=70_000,
+                exec_qty=4,
+            )
+        )
+        assert buy_order.status == OrderStatus.PARTIALLY_FILLED
+        assert buy_order.filled_qty == 4
+        assert monitor.get("005930").quantity == 4  # type: ignore[union-attr]
+
+        await broker.handle_fill_event(
+            FillEvent(
+                kiwoom_ord_no="ORD-1",
+                symbol="A005930",
+                side=OrderSide.BUY,
+                order_qty=10,
+                unfilled_qty=0,
+                exec_price=70_200,
+                exec_qty=6,
+            )
+        )
+        assert buy_order.status == OrderStatus.FILLED
+        assert buy_order.filled_qty == 10
+        assert buy_order.avg_fill_price == pytest.approx(70_120.0)
+        assert "005930" not in broker.pending_buy_symbols
+        pos_sec = monitor.get("005930")
+        assert pos_sec is not None
+        assert pos_sec.quantity == 10
+        assert pos_sec.entry_avg_price == pytest.approx(70_120.0)
+
+        # 4. Partial sell fills (4 @ 71,000 then 6 @ 71,200 -> avg exit 71,120.0) close position on completion
+        sell_intent = monitor.request_close("005930", expected_price=71_100, close_reason=CloseReason.HARD_TP)
+        assert sell_intent is not None
+        sell_order = await broker.submit_order(sell_intent)
+        assert sell_order.kiwoom_ord_no == "ORD-2"
+
+        await broker.handle_fill_event(
+            FillEvent(
+                kiwoom_ord_no="ORD-2",
+                symbol="A005930",
+                side=OrderSide.SELL,
+                order_qty=10,
+                unfilled_qty=6,
+                exec_price=71_000,
+                exec_qty=4,
+            )
+        )
+        assert sell_order.status == OrderStatus.PARTIALLY_FILLED
+        assert len(closed_seen) == 0  # still closing remaining 6 shares
+
+        await broker.handle_fill_event(
+            FillEvent(
+                kiwoom_ord_no="ORD-2",
+                symbol="A005930",
+                side=OrderSide.SELL,
+                order_qty=10,
+                unfilled_qty=0,
+                exec_price=71_200,
+                exec_qty=6,
+            )
+        )
+        assert sell_order.status == OrderStatus.FILLED
+        assert sell_order.avg_fill_price == pytest.approx(71_120.0)
+        assert monitor.get("005930") is None
+        assert len(closed_seen) == 1
+        assert closed_seen[0].exit_price == pytest.approx(71_120.0)
+        assert closed_seen[0].exit_reason == CloseReason.HARD_TP
+        assert closed_seen[0].realized_pnl_krw is not None and closed_seen[0].realized_pnl_krw > 0
+
+        # 5. WS 04 balance update with A-prefix normalizes symbol
+        await broker.handle_balance_event(
+            BalanceEvent(symbol="A035420", quantity=5, avg_entry_price=200_000.0, current_price=205_000)
+        )
+        assert monitor.get("035420").highest_price == pytest.approx(205_000.0)  # type: ignore[union-attr]
+
+        await broker.close()
+        await limiter.close()
+
+
+@pytest.mark.asyncio
+async def test_kiwoom_broker_unfilled_limit_order_auto_cancels_via_kt10003() -> None:
+    strategy = StrategyConfig()
+    monitor = PositionMonitor(strategy)
+    monitor.open_position(symbol="005930", quantity=10, entry_avg_price=70_000.0)
+
+    cancelled_calls: list[dict[str, object]] = []
+    timeout_gate = asyncio.Event()
+
+    async def gated_sleep(duration: float) -> None:
+        assert duration == pytest.approx(10.0)
+        await timeout_gate.wait()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(200, json={"return_code": 0, "token": "tok", "expires_in": 3600})
+        api_id = request.headers["api-id"]
+        body = json.loads(request.content.decode("utf-8"))
+        if api_id == "kt10003":
+            cancelled_calls.append(body)
+            return httpx.Response(200, json={"return_code": 0, "ord_no": "CNCL-1"})
+        return httpx.Response(200, json={"return_code": 0, "ord_no": "LIM-1", "dmst_stex_tp": "KRX"})
+
+    async with httpx.AsyncClient(
+        base_url="https://mockapi.kiwoom.com",
+        transport=httpx.MockTransport(handler),
+    ) as http:
+        limiter = PriorityTokenBucketLimiter(rate_per_sec=100.0, capacity=20)
+        rest = KiwoomRESTClient(
+            base_url="https://mockapi.kiwoom.com",
+            auth=KiwoomAuthManager(base_url="https://mockapi.kiwoom.com", app_key="k", app_secret="s", http_client=http),
+            rate_limiter=limiter,
+            http_client=http,
+        )
+        broker = KiwoomBroker(
+            strategy=strategy,
+            rest_client=rest,
+            position_monitor=monitor,
+            sleep_fn=gated_sleep,
+        )
+
+        # Submit LIMIT sell (transitions position OPEN -> CLOSING)
+        sell_intent = monitor.request_close(
+            "005930",
+            expected_price=71_000,
+            close_reason=CloseReason.LLM_SELL,
+            order_type=OrderType.LIMIT,
+            limit_price=71_500,
+        )
+        assert sell_intent is not None
+        order = await broker.submit_order(sell_intent)
+        assert order.status == OrderStatus.SUBMITTED
+        assert monitor.get("005930").state == PositionState.CLOSING  # type: ignore[union-attr]
+
+        # Fire timeout -> auto-cancels via kt10003 and reverts position CLOSING -> OPEN!
+        timeout_gate.set()
+        await asyncio.sleep(0.02)
+
+        assert len(cancelled_calls) == 1
+        assert cancelled_calls[0]["orig_ord_no"] == "LIM-1"
+        assert cancelled_calls[0]["cncl_qty"] == "0"
+        assert order.status == OrderStatus.CANCELLED
+        assert monitor.get("005930").state == PositionState.OPEN  # type: ignore[union-attr]
+
+        await broker.close()
+        await limiter.close()
+
+
+@pytest.mark.asyncio
+async def test_replay_paper_broker_orderbook_fills_slippage_and_resting_limit() -> None:
+    strategy = StrategyConfig()
+    monitor = PositionMonitor(strategy)
+    broker = ReplayPaperBroker(
+        strategy=strategy,
+        position_monitor=monitor,
+        initial_cash_krw=10_000_000,
+    )
+    t0 = datetime(2026, 12, 23, 0, 10, 0, tzinfo=UTC)
+
+    # Seed 0D orderbook: bid1=70,000, ask1=70,100
+    await broker.update_orderbook(
+        OrderbookSnapshot(
+            symbol="005930",
+            bids=[OrderbookLevel(price=70_000, quantity=500)],
+            asks=[OrderbookLevel(price=70_100, quantity=500)],
+            timestamp=t0,
+        )
+    )
+
+    # 1. MARKET BUY expected at 70,000 fills at ask1=70,100 -> adverse slippage = +14.29 bps
+    buy_rec = await broker.submit_order(
+        OrderIntent(
+            symbol="005930",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            quantity=10,
+            expected_price=70_000,
+            take_profit_pct=2.0,
+            stop_loss_pct=1.0,
+            detection_source="condition:TAPE_EARLY_BREAK",
+        ),
+        now=t0,
+    )
+    assert buy_rec.status == OrderStatus.FILLED
+    assert buy_rec.avg_fill_price == pytest.approx(70_100.0)
+    buy_fill = broker.fill_history[0]
+    assert buy_fill.slippage_bps == pytest.approx(((70_100 - 70_000) / 70_000) * 10_000, abs=0.02)
+    assert buy_fill.fee_krw == pytest.approx(round(701_000 * 0.00015, 2))
+    assert buy_fill.tax_krw == 0.0
+
+    # 2. Update orderbook higher: bid1=71,000, ask1=71,100 -> MARKET SELL expected 71,100 fills at bid1=71,000
+    await broker.update_orderbook(
+        OrderbookSnapshot(
+            symbol="005930",
+            bids=[OrderbookLevel(price=71_000, quantity=500)],
+            asks=[OrderbookLevel(price=71_100, quantity=500)],
+            timestamp=t0,
+        )
+    )
+    sell_intent = monitor.request_close("005930", expected_price=71_100, close_reason=CloseReason.HARD_TP)
+    assert sell_intent is not None
+    sell_rec = await broker.submit_order(sell_intent, now=t0)
+    assert sell_rec.status == OrderStatus.FILLED
+    sell_fill = broker.fill_history[1]
+    assert sell_fill.exec_price == 71_000
+    assert sell_fill.slippage_bps == pytest.approx(((71_100 - 71_000) / 71_100) * 10_000, abs=0.02)
+    assert sell_fill.tax_krw == pytest.approx(round(710_000 * 0.0018, 2))
+    assert broker.daily_realized_pnl_krw > 0
+
+    # 3. Resting LIMIT BUY below ask1=71,100 stays SUBMITTED until ask1 drops <= 70,500
+    lim_order = await broker.submit_order(
+        OrderIntent(
+            symbol="005930",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=5,
+            limit_price=70_500,
+            expected_price=70_500,
+        ),
+        now=t0,
+    )
+    assert lim_order.status == OrderStatus.SUBMITTED
+    assert "005930" in broker.pending_buy_symbols
+
+    matched = await broker.update_orderbook(
+        OrderbookSnapshot(
+            symbol="005930",
+            bids=[OrderbookLevel(price=70_300, quantity=500)],
+            asks=[OrderbookLevel(price=70_400, quantity=500)],
+            timestamp=t0,
+        )
+    )
+    assert len(matched) == 1
+    assert lim_order.status == OrderStatus.FILLED
+    assert matched[0].exec_price == 70_400
+    assert "005930" not in broker.pending_buy_symbols

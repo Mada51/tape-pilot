@@ -1,0 +1,185 @@
+"""Token-efficient JSON snapshot serializer and KRX tape-reading system prompt builder."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+from tape_pilot.config import PresetProfile
+from tape_pilot.models.decision import PersonalityPreset, TriggerEvent
+from tape_pilot.models.market import FeatureSnapshot
+from tape_pilot.models.order import Position
+
+_BASE_TAPE_READING_PROMPT = """당신은 한국 주식(KRX) 장초반 초단타(스캘핑) 호가·체결(Tape Reading) 전문 트레이더입니다.
+입력된 종목은 이미 'TAPE_EARLY_BREAK'(장초반 거래량 돌파) 조건식에 포착되어 1차 수급 트리거를 통과했습니다.
+당신의 유일한 임무는 압축된 호가(ob)·체결(flow)·가격(px) 스냅샷을 보고 '진짜 돌파'와 '가짜 돌파(설거지)'를 구분해 즉시 BUY, SELL, HOLD 중 하나를 JSON으로 결정하는 것입니다.
+
+[핵심 판독 원칙 - 한국 호가창 특수성]
+1. 진짜 돌파(BUY 우호):
+   - KRX 상승 돌파 시 매도잔량이 매수잔량보다 많은 것(bid_ask_ratio_5가 0.3~1.3)은 자연스럽다. 핵심은 매도 1~2호가 벽을 실제 시장가 매수 체결(buy_ratio_10s >= 0.65, tps_accel >= 1.5)로 빠르게 갉아먹고 있는가다.
+   - VWAP 위(vwap_gap_pct 0.3~3.5%)에서 당일 고가 부근(from_day_high_pct >= -0.5%)을 돌파·지지하며, 편입 직후(elapsed_s <= 60) 수급이 가속될 때 진입 우선순위가 높다.
+2. 가짜 돌파 / 설거지(HOLD 또는 SELL):
+   - 허매수 함정: bid_ask_ratio_5 >= 2.5로 매수벽만 두꺼운데 buy_ratio_10s <= 0.55이거나 고점을 못 뚫고 정체되면 설거지다. 절대 BUY 금지.
+   - 과열 추격: vwap_gap_pct >= 4.0%이거나 chg_pct >= 13% 이상에서 체결강도 증가(str_delta_10s)가 둔화되면 단기 꼭지다.
+   - 윗꼬리 매도 출회: from_day_high_pct <= -1.0%이면서 buy_ratio_10s가 1분 평균(buy_ratio_1m)보다 급락하면 즉시 관망(미보유) 또는 청산(보유).
+3. 보유 포지션(pos != null) 관리:
+   - 평가수익 중이라도 buy_ratio_10s <= 0.40으로 매도 체결이 쏟아지거나 VWAP 이탈 조짐이 보이면 하드 손절선 도달 전에 SELL로 선제 청산하라.
+   - 매수 수급이 유지되고 고점을 높이는 중이면 HOLD로 수익을 연장하라.
+4. 주문 방식 및 목표치:
+   - 돌파 가속이 강하고 스프레드가 1틱이면 MARKET, 매도벽 직전 눌림 대기면 LIMIT(현재가 또는 매도1호가)를 선택하라.
+   - take_profit_pct는 1.0~2.5 범위, stop_loss_pct는 0.6~1.2 범위에서 변동성에 맞게 제안하라.
+   - 확신이 불분명하면 무리하게 진입하지 말고 HOLD를 선택하라.
+
+[출력 규칙]
+- 반드시 지정된 JSON 스키마만 출력하고 마크다운이나 부연 설명은 절대 추가하지 마라.
+- reason은 핵심 근거만 담아 한국어 60자 이내로 간결하게 작성하라."""
+
+_PRESET_GUIDANCE: dict[PersonalityPreset, str] = {
+    PersonalityPreset.AGGRESSIVE: (
+        "공격적 프리셋(aggressive): 진짜 돌파 시그널(매수체결 우위 + 호가 소화 가속)이 확인되면 "
+        "초반 모멘텀을 놓치지 않도록 적극 진입하되, 설거지 패턴과 보유 중 매도폭탄은 가차 없이 차단/청산하라."
+    ),
+    PersonalityPreset.NEUTRAL: (
+        "중립 프리셋(neutral): 호가 소화와 VWAP 지지, 1분 고점 돌파가 균형 있게 확인되는 구간만 선별 진입하고 "
+        "애매한 추격 구간은 HOLD로 넘겨라."
+    ),
+    PersonalityPreset.CONSERVATIVE: (
+        "보수적 프리셋(conservative): 확실한 매도벽 돌파, 뚜렷한 VWAP 상단 안착, 높은 10초 매수체결 비중이 "
+        "모두 겹치는 최상급 셋업에만 진입하고 조금이라도 흔들리면 HOLD 또는 조기 SELL하라."
+    ),
+}
+
+
+def build_system_prompt(
+    preset: PersonalityPreset,
+    preset_profile: PresetProfile,
+) -> str:
+    """Build the TAPE_EARLY_BREAK KRX tape-reading prompt with active preset guidance."""
+    preset_block = (
+        f"\n\n[현재 매매 성향 프리셋: {preset.value.upper()}]\n"
+        f"- 진입 지침: {_PRESET_GUIDANCE[preset]}\n"
+        f"- 스타일 요약: {preset_profile.prompt_style}\n"
+        f"- 기준 confidence 하한: {preset_profile.min_confidence:.2f}, "
+        f"기본 목표 익절/손절 참고치: +{preset_profile.default_take_profit_pct:.1f}% / "
+        f"-{preset_profile.default_stop_loss_pct:.1f}%"
+    )
+    return f"{_BASE_TAPE_READING_PROMPT}{preset_block}"
+
+
+def serialize_decision_context(
+    snapshot: FeatureSnapshot,
+    *,
+    trigger_event: TriggerEvent | None = None,
+    position: Position | None = None,
+    available_cash_krw: int = 0,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Serialize FeatureSnapshot + Position + cash into a compact dict for LLM prompts.
+
+    Top-level keys: sym, src, elapsed_s, reentry, trg, px, ob, flow, pos, cash_krw.
+    """
+    ob = snapshot.orderbook
+    flow = snapshot.trade_flow
+    px = snapshot.price_context
+    ref = now or snapshot.timestamp or datetime.now(UTC)
+
+    pos_payload: dict[str, Any] | None = None
+    if position is not None:
+        ref_price = float(px.last_price) if px.last_price > 0 else position.entry_avg_price
+        held_sec = max(0.0, (ref - position.opened_at).total_seconds())
+        pos_payload = {
+            "qty": position.quantity,
+            "avg_px": round(position.entry_avg_price, 1),
+            "pnl_pct": round(position.unrealized_pnl_pct(ref_price), 3),
+            "hwm": round(position.high_water_mark, 1),
+            "dd_pct": round(position.drawdown_from_peak_pct(ref_price), 3),
+            "tp_pct": position.take_profit_pct,
+            "sl_pct": position.stop_loss_pct,
+            "held_s": round(held_sec, 1),
+        }
+
+    bid_wall_compact = (
+        {
+            "lv": ob.bid_wall.level,
+            "px": ob.bid_wall.price,
+            "qty": ob.bid_wall.quantity,
+            "mul": ob.bid_wall.multiplier,
+        }
+        if ob.bid_wall
+        else None
+    )
+    ask_wall_compact = (
+        {
+            "lv": ob.ask_wall.level,
+            "px": ob.ask_wall.price,
+            "qty": ob.ask_wall.quantity,
+            "mul": ob.ask_wall.multiplier,
+        }
+        if ob.ask_wall
+        else None
+    )
+
+    return {
+        "sym": snapshot.symbol,
+        "src": snapshot.detection_source or "unknown",
+        "elapsed_s": round(snapshot.detected_elapsed_sec, 1),
+        "reentry": snapshot.reentry_count,
+        "trg": trigger_event.trigger_type.value if trigger_event is not None else "MANUAL",
+        "px": {
+            "last": px.last_price,
+            "vwap": round(px.vwap, 1),
+            "vwap_gap_pct": round(px.vwap_deviation_pct, 2),
+            "chg_pct": round(px.change_pct, 2) if px.change_pct is not None else None,
+            "high_1m": px.high_1m,
+            "from_high_1m_pct": round(px.from_high_1m_pct, 2),
+            "day_high": px.day_high,
+            "from_day_high_pct": round(px.from_day_high_pct, 2),
+            "brk_1m_hi": px.breakout_1m_high,
+        },
+        "ob": {
+            "bid1": ob.best_bid,
+            "ask1": ob.best_ask,
+            "bid_qty_3": ob.bid_total_3,
+            "bid_qty_5": ob.bid_total_5,
+            "ask_qty_5": ob.ask_total_5,
+            "bid_ask_ratio_5": round(ob.bid_ask_ratio_5, 2),
+            "imbalance_5": round(ob.imbalance_5, 3),
+            "spread_ticks": ob.spread_ticks,
+            "bid_wall": bid_wall_compact,
+            "ask_wall": ask_wall_compact,
+        },
+        "flow": {
+            "ticks_10s": flow.tick_count_10s,
+            "buy_10s": flow.buy_vol_10s,
+            "sell_10s": flow.sell_vol_10s,
+            "buy_ratio_10s": round(flow.buy_vol_ratio_10s, 3),
+            "buy_ratio_1m": round(flow.buy_vol_ratio_1m, 3),
+            "str_10s": round(flow.exec_strength_10s, 1),
+            "str_1m": round(flow.exec_strength_1m, 1),
+            "str_delta_10s": round(flow.exec_strength_diff_10s, 1),
+            "tps_10s": round(flow.ticks_per_sec_10s, 2),
+            "tps_accel": round(flow.tick_acceleration, 2),
+        },
+        "pos": pos_payload,
+        "cash_krw": int(available_cash_krw),
+    }
+
+
+def serialize_decision_json(
+    snapshot: FeatureSnapshot,
+    *,
+    trigger_event: TriggerEvent | None = None,
+    position: Position | None = None,
+    available_cash_krw: int = 0,
+    now: datetime | None = None,
+) -> str:
+    """Serialize decision context as compact single-line JSON to minimize input tokens."""
+    ctx = serialize_decision_context(
+        snapshot,
+        trigger_event=trigger_event,
+        position=position,
+        available_cash_krw=available_cash_krw,
+        now=now,
+    )
+    return json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))

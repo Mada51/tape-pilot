@@ -1,0 +1,129 @@
+# =============================================================================
+# Tape-Pilot Strategy & Risk Configuration
+# =============================================================================
+
+# 성향 프리셋: aggressive | neutral | conservative
+preset: aggressive
+
+presets:
+  aggressive:
+    min_confidence: 0.60
+    prompt_style: "공격적 단타 모멘텀 추종: 체결강도 급증과 매수 호가 우위 확인 시 빠른 진입을 선호하되 손절은 기계적으로 준수"
+    default_take_profit_pct: 1.5
+    default_stop_loss_pct: 0.8
+  neutral:
+    min_confidence: 0.70
+    prompt_style: "균형형 단타: 호가 지지와 거래량·체결강도가 동반된 구간만 선별 진입"
+    default_take_profit_pct: 1.3
+    default_stop_loss_pct: 0.7
+  conservative:
+    min_confidence: 0.80
+    prompt_style: "보수적 확인 돌파: 뚜렷한 매수벽 지지·VWAP 상단 안착·연속 매수 체결이 모두 확인될 때만 진입"
+    default_take_profit_pct: 1.0
+    default_stop_loss_pct: 0.5
+
+screener:
+  # 종목 선정 모드: condition | ranking | hybrid (기본: condition)
+  mode: condition
+  max_active_conditions: 10              # 키움 WS 실시간 조건검색 최대 10건 제한
+  conditions:
+    - name: "TAPE_EARLY_BREAK"
+      active_from: "09:02"
+      active_to: "10:30"
+      priority: 1
+  refresh_interval_seconds: 240          # 4분 주기 갱신 (ranking/hybrid 또는 시간대 조건식 전환 점검)
+  max_watchlist_size: 8                  # 동시 감시 종목 수 (5~10개 권장)
+  min_change_pct: 2.0                    # 당일 최소 등락률 (%)
+  max_change_pct: 15.0                   # 당일 최대 등락률 (%)
+  min_trading_value_krw: 10000000000     # 최소 거래대금 100억원
+  min_exec_strength: 110.0               # 최소 체결강도 (%)
+  volume_spike_ratio: 2.0                # 직전 대비 거래량 급증 배수
+  # 조건식 조회 실패 또는 모의투자 서버 순위 TR 실패/빈 응답 시 자동 전환할 수동 종목 리스트
+  fallback_watchlist:
+    - "005930"  # 삼성전자
+    - "000660"  # SK하이닉스
+    - "035420"  # NAVER
+    - "035720"  # 카카오
+    - "005380"  # 현대차
+
+market_data:
+  short_window_seconds: 10
+  medium_window_seconds: 60
+  long_window_seconds: 300
+  max_ticks_per_symbol: 5000
+  wall_volume_multiplier: 2.5            # 평균 호가 잔량 대비 2.5배 이상이면 대량 호가벽으로 탐지
+  record_ticks_in_paper: false           # true면 paper 모드 실시간 0B/0D를 data/replays/에 녹화
+
+llm:
+  thinking_level: "low"                  # 최신 google-genai thinking_level: minimal | low | medium | high | xhigh (thinking_budget 미사용)
+  review_thinking_level: "medium"        # 사후 복기/정밀 분석용(Neon 계열) thinking_level
+  timeout_seconds: 3.0                   # LLM 호출 엄격 타임아웃 (초)
+  max_concurrent_calls: 3                # asyncio.Semaphore 동시 호출 제한
+  temperature: 0.1                       # OpenAI 호환 프로바이더용 온도
+
+triggers:
+  # 진입 사전 차단 게이트 (하나라도 해당 시 LLM 호출 Skip)
+  warmup_seconds: 5.0                    # 구독 후 최소 웜업 시간 (초)
+  min_ticks_10s: 5                       # 최근 10초 최소 체결 건수
+  max_spread_ticks: 2                    # 최대 허용 스프레드 (틱 수)
+  min_vwap_gap_pct: 0.0                  # VWAP 괴리율 하한 (%)
+  max_vwap_gap_pct: 5.0                  # VWAP 괴리율 상한 (%)
+  fake_bid_ask_ratio_threshold: 3.5      # 허매수 설거지 의심: 호가 잔량비 상한
+  fake_buy_ratio_threshold: 0.55         # 허매수 설거지 의심: 10초 매수체결 비중 하한
+  stale_elapsed_seconds: 180.0           # 편입 후 경과 시간 초과 기준 (초)
+  stale_from_high_1m_pct: -1.0           # 편입 경과 시 1분 고가 대비 하락 차단 기준 (%)
+  # 보유 종목 재평가 트리거
+  position_review_interval_seconds: 20   # 보유 종목 정기 재평가 간격 (초)
+  urgent_debounce_seconds: 5.0           # 보유 종목 긴급 재평가 최소 디바운스 (초)
+  urgent_sell_buy_ratio_threshold: 0.35  # 긴급: 10초 매수체결 비중 급락 기준
+  urgent_bid_top3_drop_pct: 50.0         # 긴급: 매수 1~3호가 잔량 직전 대비 급감 기준 (%)
+  # 성향 프리셋별 진입 발동 임계값 & 쿨다운
+  presets:
+    aggressive:
+      entry_cooldown_seconds: 20
+      min_buy_vol_ratio_10s: 0.62
+      min_exec_strength_10s: 130.0
+      min_exec_strength_delta_pp: 5.0
+      min_tps_10s: 2.0
+      min_tick_acceleration: 1.3
+      max_from_high_1m_pct: -0.3
+    neutral:
+      entry_cooldown_seconds: 30
+      min_buy_vol_ratio_10s: 0.66
+      min_exec_strength_10s: 145.0
+      min_exec_strength_delta_pp: 8.0
+      min_tps_10s: 2.5
+      min_tick_acceleration: 1.5
+      max_from_high_1m_pct: -0.2
+    conservative:
+      entry_cooldown_seconds: 40
+      min_buy_vol_ratio_10s: 0.72
+      min_exec_strength_10s: 160.0
+      min_exec_strength_delta_pp: 12.0
+      min_tps_10s: 3.0
+      min_tick_acceleration: 1.8
+      max_from_high_1m_pct: -0.1
+
+risk:
+  max_positions: 3                       # 최대 동시 보유 종목 수
+  max_allocation_pct: 0.20               # 종목당 최대 투자 비중 (20%)
+  daily_max_loss_pct: -5.0               # 일일 최대 손실 서킷브레이커 (-5.0%, 모의실험 기본값)
+  min_order_amount_krw: 100000           # 최소 주문 금액 (10만원)
+  entry_start_time: "09:02"              # 신규 진입 허용 시작 (KST)
+  entry_end_time: "15:15"                # 신규 진입 허용 종료 (KST)
+  force_close_time: "15:18"              # 장마감 전량 강제 청산 시각 (15:20 동시호가 직전)
+  min_take_profit_pct: 0.6               # LLM 제안 익절률 클램핑 하한 (%)
+  max_take_profit_pct: 4.0               # LLM 제안 익절률 클램핑 상한 (%)
+  min_stop_loss_pct: 0.4                 # LLM 제안 손절률 클램핑 하한 (%)
+  max_stop_loss_pct: 2.0                 # LLM 제안 손절률 클램핑 상한 (%)
+  trailing_stop_enabled: true            # 고점 대비 트레일링 스탑 활성화
+  trailing_stop_pct: 0.5                 # 고점 대비 하락 시 청산 기준 (기본 0.5%)
+  trailing_stop_activation_pct: 0.6      # 진입가 대비 +0.6% 이상 수익 도달 후 트레일링 활성화
+  unfilled_order_timeout_seconds: 10     # 지정가 미체결 자동 취소 대기 시간 (초)
+
+execution:
+  buy_fee_rate: 0.00015                  # 매수 수수료율 (0.015%)
+  sell_fee_rate: 0.00015                 # 매도 수수료율 (0.015%)
+  sell_tax_rate: 0.0018                  # 매도 증권거래세율 (0.18%, KRX 기준)
+  initial_paper_cash_krw: 10000000       # ReplayPaperBroker 초기 가상 예수금 (1,000만원)
+  export_dir: "exports"                  # 일별 매매 일지 CSV 저장 폴더
