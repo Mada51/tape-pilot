@@ -248,6 +248,12 @@ class GeminiProvider(BaseLLMProvider):
             self._client = genai.Client(api_key=self._api_key)
         return self._client
 
+    async def close(self) -> None:
+        """Close underlying google-genai client if initialized."""
+        client = self._client
+        if client is not None and hasattr(client, "close"):
+            client.close()
+
     def build_generate_config(self, system_prompt: str) -> genai_types.GenerateContentConfig:
         """Construct GenerateContentConfig with `thinking_level` and strict JSON Schema."""
         return genai_types.GenerateContentConfig(

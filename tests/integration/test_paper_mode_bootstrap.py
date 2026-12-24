@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,7 @@ from tape_pilot.kiwoom.rest_client import KiwoomRESTClient
 from tape_pilot.kiwoom.ws_client import KiwoomWSClient
 from tape_pilot.llm_agent.agent import LLMDecisionAgent
 from tape_pilot.llm_agent.client import GeminiProvider, OpenAICompatibleProvider
-from tape_pilot.main import TradingOrchestrator
+from tape_pilot.main import TradingOrchestrator, _lingering_non_daemon_threads
 from tape_pilot.market_data.features import MarketDataEngine
 from tape_pilot.market_data.recorder import TickRecorder
 from tape_pilot.risk.manager import RiskManager
@@ -290,3 +292,104 @@ async def test_paper_mode_full_startup_reconcile_ws_login_and_shutdown_with_mock
         assert report.mode == "paper"
         assert report.csv_export_path is not None
         assert report.csv_export_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_init_failure_after_db_connect_closes_db_and_leaves_no_lingering_threads(
+    tmp_path: Path,
+) -> None:
+    """If setup() fails AFTER SQLite opens, finally closes DB/aiosqlite thread and propagates error."""
+
+    def _failing_rest(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"return_code": -1, "return_msg": "server boom"})
+
+    settings = AppSettings(
+        _env_file=None,
+        bot_mode=BotMode.PAPER,
+        sqlite_db_path=tmp_path / "fail_init.db",
+        kiwoom_app_key="dummy-app-key",
+        kiwoom_app_secret="dummy-app-secret",
+        llm_provider=LLMProviderType.GEMINI,
+        llm_model="gemini-helium",
+        gemini_api_key="dummy-gemini-key",
+        dashboard_enabled=False,
+    )
+    strategy = load_strategy_config(REPO_ROOT / "config" / "strategy.yaml")
+
+    async with httpx.AsyncClient(
+        base_url=settings.effective_kiwoom_rest_url,
+        transport=httpx.MockTransport(_failing_rest),
+    ) as failing_http:
+        orch = TradingOrchestrator(
+            settings=settings,
+            strategy=strategy,
+            enable_dashboard=False,
+            export_dir=tmp_path / "exports_fail",
+            http_client=failing_http,
+        )
+        with pytest.raises(Exception, match="500|OAuth"):
+            await orch.run()
+
+        # DB connection (and its non-daemon aiosqlite worker thread) MUST already be closed
+        assert orch._db is not None
+        assert orch._db._conn is None
+        assert _lingering_non_daemon_threads() == []
+
+
+def test_cli_subprocess_exits_immediately_with_code_1_on_init_failure(tmp_path: Path) -> None:
+    """Real subprocess exits immediately with code 1 (no hang from aiosqlite thread) when init/startup fails."""
+    # Case 1: Replay file missing (fails after DB connect)
+    proc_missing = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tape_pilot.main",
+            "--mode",
+            "replay",
+            "--replay-file",
+            str(tmp_path / "does_not_exist.jsonl"),
+            "--db-path",
+            str(tmp_path / "sub_missing.db"),
+            "--no-dashboard",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    assert proc_missing.returncode == 1
+    assert "[ERROR]" in proc_missing.stderr
+
+    # Case 2: Simulated constructor failure mid-setup AFTER Database.connect() opens aiosqlite worker thread
+    crash_script = (
+        "import tape_pilot.main as m; "
+        "orig = m.PriorityTokenBucketLimiter; "
+        "def boom(**kw): raise TypeError('simulated init crash after db connect'); "
+        "m.PriorityTokenBucketLimiter = boom; "
+        "m._finalize_process_exit(m.cli(["
+        "'--mode', 'paper', '--no-dashboard', '--db-path', "
+        f"{str(tmp_path / 'sub_crash.db')!r}"
+        "]))"
+    )
+    proc_crash = subprocess.run(
+        [sys.executable, "-c", crash_script],
+        cwd=str(REPO_ROOT),
+        env={
+            "PATH": "",
+            "BOT_MODE": "paper",
+            "KIWOOM_APP_KEY": "dummy-key",
+            "KIWOOM_APP_SECRET": "dummy-secret",
+            "LLM_PROVIDER": "mock",
+            "DASHBOARD_ENABLED": "false",
+        },
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    assert proc_crash.returncode == 1
+    assert "simulated init crash after db connect" in proc_crash.stderr
+    # Clean teardown closed aiosqlite cleanly without needing forced os._exit warning
+    assert "Forcing exit" not in proc_crash.stderr
+

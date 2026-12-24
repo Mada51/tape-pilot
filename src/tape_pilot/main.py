@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
+import threading
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
@@ -512,157 +514,162 @@ class TradingOrchestrator:
         if mode in (BotMode.PAPER, BotMode.LIVE):
             self._settings.validate_runtime_credentials()
 
-        # 1. SQLite DB initialization (WAL + FK + schema)
-        self._db = Database(self._settings.sqlite_db_path)
-        await self._db.connect()
-        self._repo = TradeRepository(self._db)
+        try:
+            # 1. SQLite DB initialization (WAL + FK + schema)
+            self._db = Database(self._settings.sqlite_db_path)
+            await self._db.connect()
+            self._repo = TradeRepository(self._db)
 
-        # 2. LLM provider & 2-stage decision agent
-        self._llm_provider = _resolve_llm_provider(
-            self._settings,
-            self._strategy,
-            explicit_provider=self._explicit_llm_provider,
-        )
-        self._agent = LLMDecisionAgent(
-            strategy=self._strategy,
-            provider=self._llm_provider,
-            trigger_engine=self._trigger_engine,
-            max_concurrent_calls=min(
-                self._settings.llm_max_concurrent_calls,
-                self._strategy.llm.max_concurrent_calls,
-            ),
-        )
-        self._dashboard_state.update_runtime(
-            status_patch={
-                "mode": mode.value,
-                "preset": self._strategy.preset.value,
-                "llm_provider": self._llm_provider.provider_name,
-                "llm_model": self._llm_provider.model,
-            },
-            emit=False,
-        )
+            # 2. LLM provider & 2-stage decision agent
+            self._llm_provider = _resolve_llm_provider(
+                self._settings,
+                self._strategy,
+                explicit_provider=self._explicit_llm_provider,
+            )
+            self._agent = LLMDecisionAgent(
+                strategy=self._strategy,
+                provider=self._llm_provider,
+                trigger_engine=self._trigger_engine,
+                max_concurrent_calls=min(
+                    self._settings.llm_max_concurrent_calls,
+                    self._strategy.llm.max_concurrent_calls,
+                ),
+            )
+            self._dashboard_state.update_runtime(
+                status_patch={
+                    "mode": mode.value,
+                    "preset": self._strategy.preset.value,
+                    "llm_provider": self._llm_provider.provider_name,
+                    "llm_model": self._llm_provider.model,
+                },
+                emit=False,
+            )
 
-        # 3. Broker + Kiwoom REST/WS setup
-        if mode == BotMode.REPLAY:
-            self._broker = ReplayPaperBroker(
-                strategy=self._strategy,
-                position_monitor=self._position_monitor,
-            )
-            self._initial_equity_krw = self._strategy.execution.initial_paper_cash_krw
-            self._account_summary = await self._broker.get_account_summary()
-        else:
-            self._auth = KiwoomAuthManager(
-                base_url=self._settings.effective_kiwoom_rest_url,
-                app_key=self._settings.kiwoom_app_key.get_secret_value(),
-                app_secret=self._settings.kiwoom_app_secret.get_secret_value(),
-                timeout_seconds=self._settings.kiwoom_http_timeout_seconds,
-                refresh_margin_seconds=self._settings.kiwoom_token_refresh_margin_seconds,
-                http_client=self._http_client,
-            )
-            self._rate_limiter = PriorityTokenBucketLimiter(
-                rate_per_sec=self._settings.kiwoom_rest_rate_limit_per_sec,
-                capacity=self._settings.kiwoom_rest_burst_capacity,
-            )
-            self._rest_client = KiwoomRESTClient(
-                base_url=self._settings.effective_kiwoom_rest_url,
-                auth=self._auth,
-                rate_limiter=self._rate_limiter,
-                timeout_seconds=self._settings.kiwoom_http_timeout_seconds,
-                http_client=self._http_client,
-            )
-            self._ws_client = KiwoomWSClient(
-                ws_url=self._settings.effective_kiwoom_ws_url,
-                auth=self._auth,
-                reconnect_base_seconds=self._settings.kiwoom_ws_reconnect_base_seconds,
-                reconnect_max_seconds=self._settings.kiwoom_ws_reconnect_max_seconds,
-                ping_interval_seconds=self._settings.kiwoom_ws_ping_interval_seconds,
-                max_active_conditions=self._strategy.screener.max_active_conditions,
-                connect_fn=self._ws_connect_fn,
-            )
-            self._broker = KiwoomBroker(
-                strategy=self._strategy,
-                rest_client=self._rest_client,
-                position_monitor=self._position_monitor,
+            # 3. Broker + Kiwoom REST/WS setup
+            if mode == BotMode.REPLAY:
+                self._broker = ReplayPaperBroker(
+                    strategy=self._strategy,
+                    position_monitor=self._position_monitor,
+                )
+                self._initial_equity_krw = self._strategy.execution.initial_paper_cash_krw
+                self._account_summary = await self._broker.get_account_summary()
+            else:
+                self._auth = KiwoomAuthManager(
+                    base_url=self._settings.effective_kiwoom_rest_url,
+                    app_key=self._settings.kiwoom_app_key.get_secret_value(),
+                    app_secret=self._settings.kiwoom_app_secret.get_secret_value(),
+                    timeout_seconds=self._settings.kiwoom_http_timeout_seconds,
+                    refresh_margin_seconds=self._settings.kiwoom_token_refresh_margin_seconds,
+                    http_client=self._http_client,
+                )
+                self._rate_limiter = PriorityTokenBucketLimiter(
+                    rate_per_sec=self._settings.kiwoom_rest_rate_limit_per_sec,
+                    capacity=self._settings.kiwoom_rest_burst_capacity,
+                )
+                self._rest_client = KiwoomRESTClient(
+                    base_url=self._settings.effective_kiwoom_rest_url,
+                    auth=self._auth,
+                    rate_limiter=self._rate_limiter,
+                    timeout_seconds=self._settings.kiwoom_http_timeout_seconds,
+                    http_client=self._http_client,
+                )
+                self._ws_client = KiwoomWSClient(
+                    ws_url=self._settings.effective_kiwoom_ws_url,
+                    auth=self._auth,
+                    reconnect_base_seconds=self._settings.kiwoom_ws_reconnect_base_seconds,
+                    reconnect_max_seconds=self._settings.kiwoom_ws_reconnect_max_seconds,
+                    ping_interval_seconds=self._settings.kiwoom_ws_ping_interval_seconds,
+                    max_active_conditions=self._strategy.screener.max_active_conditions,
+                    connect_fn=self._ws_connect_fn,
+                )
+                self._broker = KiwoomBroker(
+                    strategy=self._strategy,
+                    rest_client=self._rest_client,
+                    position_monitor=self._position_monitor,
+                    ws_client=self._ws_client,
+                )
+
+            self._broker.on_fill(self._on_fill)
+            self._broker.on_position_closed(self._on_position_closed)
+
+            # 4. Screener, WatchlistManager, and MarketDataEngine
+            self._subscriber = _OrchestratorSubscriber(
+                trigger_engine=self._trigger_engine,
+                now_fn=self._now_utc,
                 ws_client=self._ws_client,
             )
-
-        self._broker.on_fill(self._on_fill)
-        self._broker.on_position_closed(self._on_position_closed)
-
-        # 4. Screener, WatchlistManager, and MarketDataEngine
-        self._subscriber = _OrchestratorSubscriber(
-            trigger_engine=self._trigger_engine,
-            now_fn=self._now_utc,
-            ws_client=self._ws_client,
-        )
-        self._condition_screener = ConditionSearchScreener(
-            self._strategy.screener,
-            ws_client=self._ws_client,
-        )
-        if self._rest_client is not None and self._strategy.screener.mode in (
-            ScreenerMode.RANKING,
-            ScreenerMode.HYBRID,
-        ):
-            self._ranking_screener = RankingRestScreener(
+            self._condition_screener = ConditionSearchScreener(
                 self._strategy.screener,
-                rest_client=self._rest_client,
+                ws_client=self._ws_client,
             )
-        self._watchlist = WatchlistManager(
-            self._strategy.screener,
-            subscriber=self._subscriber,
-            condition_screener=self._condition_screener,
-            ranking_screener=self._ranking_screener,
-            held_symbols_provider=lambda: self._position_monitor.held_symbols,
-        )
-        self._market_data = MarketDataEngine(
-            self._strategy.market_data,
-            metadata_provider=self._watchlist.get_symbol_metadata,
-        )
-
-        # Wire WS callbacks & optional raw 0B/0D tick recorder before connecting
-        if mode in (BotMode.PAPER, BotMode.LIVE):
-            assert self._ws_client is not None
-            self._ws_client.on_orderbook(self.handle_orderbook)
-            self._ws_client.on_trade(self.handle_trade)
-            if self._record_ticks:
-                self._recorder = TickRecorder(replay_dir=Path("data/replays"))
-                self._ws_client.on_raw_market_frame(self._recorder.record_raw_frame)
-                logger.info("TickRecorder enabled -> %s", self._recorder.output_path)
-
-        # 5. Startup broker reconciliation & external WS login (paper/live)
-        if mode in (BotMode.PAPER, BotMode.LIVE) and connect_external:
-            summary, existing_positions = await self._broker.reconcile_on_startup()
-            self._account_summary = summary
-            holdings_val = sum(
-                int(round(p.entry_avg_price * p.quantity)) for p in existing_positions.values()
+            if self._rest_client is not None and self._strategy.screener.mode in (
+                ScreenerMode.RANKING,
+                ScreenerMode.HYBRID,
+            ):
+                self._ranking_screener = RankingRestScreener(
+                    self._strategy.screener,
+                    rest_client=self._rest_client,
+                )
+            self._watchlist = WatchlistManager(
+                self._strategy.screener,
+                subscriber=self._subscriber,
+                condition_screener=self._condition_screener,
+                ranking_screener=self._ranking_screener,
+                held_symbols_provider=lambda: self._position_monitor.held_symbols,
             )
-            self._initial_equity_krw = max(
-                1, summary.orderable_cash_krw + holdings_val
+            self._market_data = MarketDataEngine(
+                self._strategy.market_data,
+                metadata_provider=self._watchlist.get_symbol_metadata,
             )
-            for sym, pos in existing_positions.items():
-                self._watchlist.mark_held(sym)
-                if pos.position_id is None:
-                    pos.position_id = await self._repo.open_position(pos)
-                self._last_highest_persisted[sym] = pos.highest_price
 
-            # Login WS -> subscribe 00/04 -> register TAPE_EARLY_BREAK condition (or fallback)
-            assert self._ws_client is not None
-            await self._ws_client.start()
-            await self._ws_client.wait_connected(timeout=15.0)
-            await self._ws_client.enable_account_streams()
-            await self._watchlist.refresh()
-            self._last_screener_refresh_mono = asyncio.get_running_loop().time()
-            self._last_account_sync_mono = self._last_screener_refresh_mono
+            # Wire WS callbacks & optional raw 0B/0D tick recorder before connecting
+            if mode in (BotMode.PAPER, BotMode.LIVE):
+                assert self._ws_client is not None
+                self._ws_client.on_orderbook(self.handle_orderbook)
+                self._ws_client.on_trade(self.handle_trade)
+                if self._record_ticks:
+                    self._recorder = TickRecorder(replay_dir=Path("data/replays"))
+                    self._ws_client.on_raw_market_frame(self._recorder.record_raw_frame)
+                    logger.info("TickRecorder enabled -> %s", self._recorder.output_path)
 
-        # 6. Build FastAPI dashboard app (always wired; uvicorn server only started when enabled)
-        controls = DashboardControls(
-            toggle_pause_buys=self.toggle_pause_buys,
-            panic_close_all=self.panic_close_all,
-            export_daily_csv=self.export_daily_csv,
-        )
-        self._dashboard_app = create_dashboard_app(self._dashboard_state, controls)
-        await self._refresh_dashboard_state(emit=False)
-        self._is_started = True
+            # 5. Startup broker reconciliation & external WS login (paper/live)
+            if mode in (BotMode.PAPER, BotMode.LIVE) and connect_external:
+                summary, existing_positions = await self._broker.reconcile_on_startup()
+                self._account_summary = summary
+                holdings_val = sum(
+                    int(round(p.entry_avg_price * p.quantity)) for p in existing_positions.values()
+                )
+                self._initial_equity_krw = max(
+                    1, summary.orderable_cash_krw + holdings_val
+                )
+                for sym, pos in existing_positions.items():
+                    self._watchlist.mark_held(sym)
+                    if pos.position_id is None:
+                        pos.position_id = await self._repo.open_position(pos)
+                    self._last_highest_persisted[sym] = pos.highest_price
+
+                # Login WS -> subscribe 00/04 -> register TAPE_EARLY_BREAK condition (or fallback)
+                assert self._ws_client is not None
+                await self._ws_client.start()
+                await self._ws_client.wait_connected(timeout=15.0)
+                await self._ws_client.enable_account_streams()
+                await self._watchlist.refresh()
+                self._last_screener_refresh_mono = asyncio.get_running_loop().time()
+                self._last_account_sync_mono = self._last_screener_refresh_mono
+
+            # 6. Build FastAPI dashboard app (always wired; uvicorn server only started when enabled)
+            controls = DashboardControls(
+                toggle_pause_buys=self.toggle_pause_buys,
+                panic_close_all=self.panic_close_all,
+                export_daily_csv=self.export_daily_csv,
+            )
+            self._dashboard_app = create_dashboard_app(self._dashboard_state, controls)
+            await self._refresh_dashboard_state(emit=False)
+            self._is_started = True
+        except BaseException:
+            # Close any already-opened DB (aiosqlite worker thread) / clients immediately so exit cannot hang
+            await self.shutdown(export_csv=False)
+            raise
 
     async def _start_dashboard_server(self) -> None:
         if not self._enable_dashboard or self._dashboard_app is None:
@@ -692,42 +699,41 @@ class TradingOrchestrator:
             self._dashboard_task = None
         self._dashboard_server = None
 
-    async def shutdown(self) -> RunReport:
-        """Gracefully stop loops, WS/REST/broker/recorder, export daily CSV, and close SQLite."""
+    @staticmethod
+    async def _close_bounded(awaitable: Any, *, timeout: float = 5.0) -> None:
+        with suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(awaitable, timeout=timeout)
+
+    async def shutdown(self, *, export_csv: bool = True) -> RunReport:
+        """Idempotently stop loops, WS/REST/broker/recorder, optionally export CSV, and close SQLite."""
         if self._housekeeping_task is not None:
             self._housekeeping_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._housekeeping_task
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(self._housekeeping_task, timeout=3.0)
             self._housekeeping_task = None
 
         await self._stop_dashboard_server()
 
         if self._condition_screener is not None:
-            with suppress(Exception):
-                await self._condition_screener.stop()
+            await self._close_bounded(self._condition_screener.stop())
         if self._ws_client is not None:
-            with suppress(Exception):
-                await self._ws_client.stop()
+            await self._close_bounded(self._ws_client.stop())
         if self._broker is not None:
-            with suppress(Exception):
-                await self._broker.close()
+            await self._close_bounded(self._broker.close())
         if self._rest_client is not None:
-            with suppress(Exception):
-                await self._rest_client.close()
+            await self._close_bounded(self._rest_client.close())
         if self._rate_limiter is not None:
-            with suppress(Exception):
-                await self._rate_limiter.close()
+            await self._close_bounded(self._rate_limiter.close())
         if self._auth is not None:
-            with suppress(Exception):
-                await self._auth.close()
+            await self._close_bounded(self._auth.close())
         if self._llm_provider is not None:
-            with suppress(Exception):
-                await self._llm_provider.close()
+            await self._close_bounded(self._llm_provider.close())
         if self._recorder is not None:
-            self._recorder.close()
+            with suppress(Exception):
+                self._recorder.close()
             self._recorder = None
 
-        if self._db is None or self._repo is None:
+        if self._db is None or self._repo is None or self._is_closed:
             return RunReport(
                 mode=self._settings.bot_mode.value,
                 events_processed=self._events_processed,
@@ -736,27 +742,39 @@ class TradingOrchestrator:
                 final_cash_krw=self._current_available_cash_krw(),
             )
 
-        # Auto-export daily CSV journal before closing DB
         csv_path: Path | None = None
-        trade_date: date | None = (
-            self._replay_trade_date if self._settings.bot_mode == BotMode.REPLAY else None
-        )
-        try:
-            csv_path = await export_daily_journal_csv(
-                self._repo,
-                trade_date=trade_date,
-                output_dir=self._export_dir,
-            )
-        except Exception:
-            logger.exception("Failed to auto-export daily CSV journal during shutdown")
+        summary = DailySummary()
+        closed_positions: list[dict[str, Any]] = []
+        decisions: list[dict[str, Any]] = []
 
-        summary_date = trade_date.strftime("%Y-%m-%d") if trade_date is not None else None
-        summary = await self._repo.get_daily_summary(trade_date=summary_date)
-        closed_positions = await self._repo.get_daily_journal_rows(trade_date=summary_date)
-        decisions = await self._repo.get_recent_decisions(limit=100)
+        try:
+            if export_csv:
+                trade_date: date | None = (
+                    self._replay_trade_date if self._settings.bot_mode == BotMode.REPLAY else None
+                )
+                try:
+                    csv_path = await export_daily_journal_csv(
+                        self._repo,
+                        trade_date=trade_date,
+                        output_dir=self._export_dir,
+                    )
+                except Exception:
+                    logger.exception("Failed to auto-export daily CSV journal during shutdown")
+
+                summary_date = trade_date.strftime("%Y-%m-%d") if trade_date is not None else None
+                with suppress(Exception):
+                    summary = await self._repo.get_daily_summary(trade_date=summary_date)
+                with suppress(Exception):
+                    closed_positions = await self._repo.get_daily_journal_rows(trade_date=summary_date)
+                with suppress(Exception):
+                    decisions = await self._repo.get_recent_decisions(limit=100)
+        finally:
+            if not self._is_closed:
+                await self._close_bounded(self._db.close())
+                self._is_closed = True
 
         final_cash = self._current_available_cash_krw()
-        report = RunReport(
+        return RunReport(
             mode=self._settings.bot_mode.value,
             events_processed=self._events_processed,
             summary=summary,
@@ -771,14 +789,9 @@ class TradingOrchestrator:
             final_cash_krw=final_cash,
         )
 
-        if not self._is_closed:
-            await self._db.close()
-            self._is_closed = True
-
-        return report
-
     async def run(self) -> RunReport:
         """Run the full orchestrator lifecycle in replay, paper, or live mode."""
+        had_error = False
         try:
             await self.setup()
             await self._start_dashboard_server()
@@ -788,8 +801,11 @@ class TradingOrchestrator:
             else:
                 self._housekeeping_task = asyncio.create_task(self._housekeeping_loop())
                 await self._stop_event.wait()
+        except BaseException:
+            had_error = True
+            raise
         finally:
-            report = await self.shutdown()
+            report = await self.shutdown(export_csv=(not had_error or self._is_started))
 
         return report
 
@@ -1492,6 +1508,15 @@ async def _run_cli_async(args: argparse.Namespace) -> int:
     return 0
 
 
+def _lingering_non_daemon_threads() -> list[threading.Thread]:
+    main_thread = threading.main_thread()
+    return [
+        t
+        for t in threading.enumerate()
+        if t is not main_thread and not t.daemon and t.is_alive()
+    ]
+
+
 def cli(argv: Sequence[str] | None = None) -> int:
     """Synchronous entrypoint for `tape-pilot` script and `python -m tape_pilot.main`."""
     parser = build_arg_parser()
@@ -1501,9 +1526,32 @@ def cli(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
         return 1
 
 
+def _finalize_process_exit(exit_code: int) -> None:
+    """Exit process cleanly; if exiting abnormally and non-daemon threads still linger, force exit."""
+    with suppress(Exception):
+        sys.stdout.flush()
+        sys.stderr.flush()
+
+    if exit_code != 0:
+        stray = _lingering_non_daemon_threads()
+        for t in stray:
+            t.join(timeout=0.2)
+        still_alive = _lingering_non_daemon_threads()
+        if still_alive:
+            names = ", ".join(t.name for t in still_alive)
+            print(
+                f"[WARN] Forcing exit ({exit_code}) with lingering non-daemon threads: {names}",
+                file=sys.stderr,
+                flush=True,
+            )
+            os._exit(exit_code)
+
+    raise SystemExit(exit_code)
+
+
 if __name__ == "__main__":
-    raise SystemExit(cli())
+    _finalize_process_exit(cli())

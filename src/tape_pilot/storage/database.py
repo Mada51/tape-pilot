@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import aiosqlite
@@ -123,22 +123,32 @@ class Database:
 
         # isolation_level=None disables implicit sqlite3 transactions so we issue explicit BEGIN/COMMIT/ROLLBACK
         conn = await aiosqlite.connect(str(self._db_path), isolation_level=None)
-        conn.row_factory = aiosqlite.Row
         self._conn = conn
+        try:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA foreign_keys=ON;")
+            await conn.execute("PRAGMA busy_timeout=5000;")
 
-        await conn.execute("PRAGMA journal_mode=WAL;")
-        await conn.execute("PRAGMA foreign_keys=ON;")
-        await conn.execute("PRAGMA busy_timeout=5000;")
+            async with self.transaction() as tx:
+                for ddl in _SCHEMA_STATEMENTS:
+                    await tx.execute(ddl)
+        except BaseException:
+            await self.close()
+            raise
 
-        async with self.transaction() as tx:
-            for ddl in _SCHEMA_STATEMENTS:
-                await tx.execute(ddl)
-
-    async def close(self) -> None:
-        """Close the active SQLite connection cleanly."""
-        if self._conn is not None:
-            await self._conn.close()
-            self._conn = None
+    async def close(self, *, timeout_seconds: float = 5.0) -> None:
+        """Close SQLite connection and guarantee the aiosqlite worker thread exits."""
+        conn = self._conn
+        self._conn = None
+        if conn is None:
+            return
+        try:
+            await asyncio.wait_for(conn.close(), timeout=timeout_seconds)
+        except BaseException:
+            # Force-stop the non-daemon aiosqlite worker thread so process exit cannot hang
+            with suppress(Exception):
+                conn.stop()
 
     async def __aenter__(self) -> Database:
         await self.connect()
