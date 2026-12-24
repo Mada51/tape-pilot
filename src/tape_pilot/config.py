@@ -574,6 +574,7 @@ class AppSettings(BaseSettings):
     llm_provider: LLMProviderType = LLMProviderType.GEMINI
     llm_model: str = "gemini-helium"
     llm_review_model: str = "gemini-4-neon"
+    eod_optimizer_model: str = "gemini-4-neon"
     llm_timeout_seconds: float = Field(default=5.0, gt=0.0)
     llm_max_concurrent_calls: int = Field(default=3, ge=1)
     gemini_api_key: SecretStr = SecretStr("")

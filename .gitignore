@@ -10,9 +10,10 @@ data/*.db-wal
 data/*.sqlite
 data/*.sqlite3
 
-# Logs & exported CSV trade journals
+# Logs, exported CSV trade journals, and EOD optimizer reports
 logs/
 exports/
+data/reports/
 *.log
 *.csv
 
