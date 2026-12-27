@@ -93,7 +93,11 @@ class _FakeWS:
                     {
                         "trnm": "CNSRLST",
                         "return_code": 0,
-                        "data": [["101", "TAPE_EARLY_BREAK"]],
+                        "data": [
+                            ["101", "TAPE_EARLY_BREAK"],
+                            ["102", "TAPE_GAP_NEW_HIGH"],
+                            ["103", "TAPE_PULLBACK_REBREAK"],
+                        ],
                     }
                 )
             )
@@ -525,6 +529,9 @@ async def test_dual_client_real_readonly_plus_kiwoom_paper_full_isolation(tmp_pa
             ),
             "program_supply": base_strategy.program_supply.model_copy(
                 update={"symbol_poll_pacing_seconds": 0.0}
+            ),
+            "market_data": base_strategy.market_data.model_copy(
+                update={"record_ticks_in_paper": False}
             ),
         }
     )

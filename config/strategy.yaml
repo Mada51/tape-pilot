@@ -27,10 +27,18 @@ screener:
   mode: condition
   max_active_conditions: 10              # 키움 WS 실시간 조건검색 최대 10건 제한
   conditions:
+    - name: "TAPE_GAP_NEW_HIGH"
+      active_from: "09:02"
+      active_to: "09:40"
+      priority: 1
     - name: "TAPE_EARLY_BREAK"
       active_from: "09:02"
       active_to: "10:30"
-      priority: 1
+      priority: 2
+    - name: "TAPE_PULLBACK_REBREAK"
+      active_from: "09:50"
+      active_to: "14:45"
+      priority: 3
   refresh_interval_seconds: 240          # 4분 주기 갱신 (ranking/hybrid 또는 시간대 조건식 전환 점검)
   max_watchlist_size: 8                  # 동시 감시 종목 수 (5~10개 권장)
   min_change_pct: 2.0                    # 당일 최소 등락률 (%)
@@ -53,7 +61,7 @@ market_data:
   long_window_seconds: 300
   max_ticks_per_symbol: 5000
   wall_volume_multiplier: 2.5            # 평균 호가 잔량 대비 2.5배 이상이면 대량 호가벽으로 탐지
-  record_ticks_in_paper: false           # true면 paper 모드 실시간 0B/0D/REGIME/SUPPLY를 data/replays/에 녹화
+  record_ticks_in_paper: true            # true면 paper 모드 실시간 0B/0D/REGIME/SUPPLY를 data/replays/에 녹화
   compress_recordings: true              # 녹화 종료 및 일일 롤오버 시 .jsonl -> .jsonl.gz 자동 압축(원본 삭제)
   retention_days: 30                     # 녹화 파일 자동 보존 기간 (일; 초과분 자동 정리)
   max_1m_candles: 120                    # 종목별 메모리 보관 1분봉 최대 개수
