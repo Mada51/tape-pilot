@@ -3,6 +3,7 @@
 키움증권 REST API / WebSocket(모의투자 기본)과 초저지연 LLM 의사결정 엔진(최신 Gemini `LLM_MODEL` Helium/Neon + `thinking_level`, OpenAI/Ollama 호환 지원)을 결합한 Python `asyncio` 기반 **KRX 장중 단타(Scalping) 자동매매 봇**입니다.
 
 자세한 아키텍처와 Phase별 구현 계획은 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)를 참고하세요.
+실운영 대시보드 접속, 서버 관리 명령어, 스케줄 및 키움 API 트러블슈팅은 [docs/operations.md](docs/operations.md)를 참고하세요.
 
 ---
 

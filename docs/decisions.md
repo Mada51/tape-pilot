@@ -5,6 +5,12 @@
 
 ---
 
+### [2026-12-27] 운영 런북(`docs/operations.md`) 추가 및 실계좌 조건식 3종 검증 기록
+- **변경**: Tailscale 대시보드 접속, Lightsail SSH/로그 점검, 09:02 자동 스케줄, 키움 `8050` 대응 및 `CNSRLST` 수동 검증 런북([docs/operations.md](operations.md)) 신설, [README.md](../README.md) 1줄 링크 추가
+- **근거**: 실계좌 `CNSRLST` 3종(`TAPE_GAP_NEW_HIGH`, `TAPE_EARLY_BREAK`, `TAPE_PULLBACK_REBREAK`) 검증 완료 이후 일상 운영·장애 대응 절차 표준화
+- **보류/제약**: 12/28~1/4 코드 프리즈 준수(런타임 Python 코드 및 `config/strategy.yaml` 수정 없음), Private 레포 전용 문서이며 `.pem`/`.env` 시크릿 커밋 금지
+- **재검토 기준**: 12/28 개장 전후 `8050` 에러 0건, 09:02~09:06 조건식 자동 전환, Tailscale HTTPS 관제 정상 접속 확인
+
 ### [2026-12-27] 조건식 3종 실운영 투입, 실시간 녹화 활성화 및 5거래일 코드 프리즈 개시
 - **변경**: `config/strategy.yaml` 3종 조건식(`TAPE_GAP_NEW_HIGH` 09:02~09:40, `TAPE_EARLY_BREAK` 09:02~10:30, `TAPE_PULLBACK_REBREAK` 09:50~14:45) 반영, `market_data.record_ticks_in_paper: true` 활성화 및 `docs/conditions.md` 최종 저장값 동기화
 - **근거**: 실계좌 영웅문4 `[0150]` 3종 저장 완료 및 12/28 정규장부터 `.jsonl.gz` 녹화·실전 표본 확보로 EOD AI Train/Val 평가 기반 마련
