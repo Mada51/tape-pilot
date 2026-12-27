@@ -58,7 +58,11 @@ class _FakePaperWS:
                     {
                         "trnm": "CNSRLST",
                         "return_code": 0,
-                        "data": [["0", "TAPE_EARLY_BREAK"]],
+                        "data": [
+                            ["0", "TAPE_EARLY_BREAK"],
+                            ["1", "TAPE_GAP_NEW_HIGH"],
+                            ["2", "TAPE_PULLBACK_REBREAK"],
+                        ],
                     }
                 )
             )
@@ -251,7 +255,8 @@ async def test_paper_mode_full_startup_reconcile_ws_login_and_shutdown_with_mock
     ]
     strategy = strategy.model_copy(
         update={
-            "screener": strategy.screener.model_copy(update={"conditions": widened_conditions})
+            "screener": strategy.screener.model_copy(update={"conditions": widened_conditions}),
+            "market_data": strategy.market_data.model_copy(update={"record_ticks_in_paper": False}),
         }
     )
 

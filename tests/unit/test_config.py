@@ -115,11 +115,11 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
 
     assert strategy.screener.mode.value == "condition"
     assert strategy.screener.allow_fallback_trading is False
-    assert len(strategy.screener.conditions) >= 1
-    assert strategy.screener.conditions[0].name == "TAPE_EARLY_BREAK"
-    assert strategy.screener.conditions[0].start_time == time(9, 2)
-    assert strategy.screener.conditions[0].end_time == time(10, 30)
-    assert strategy.screener.conditions[0].priority == 1
+    assert [(c.name, c.start_time, c.end_time, c.priority) for c in strategy.screener.conditions] == [
+        ("TAPE_GAP_NEW_HIGH", time(9, 2), time(9, 40), 1),
+        ("TAPE_EARLY_BREAK", time(9, 2), time(10, 30), 2),
+        ("TAPE_PULLBACK_REBREAK", time(9, 50), time(14, 45), 3),
+    ]
     assert len(strategy.screener.fallback_watchlist) >= 1
     assert "005930" in strategy.screener.fallback_watchlist
 
@@ -139,6 +139,7 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.risk.trailing_min_profit_pct == pytest.approx(0.30)
     assert strategy.risk.llm_sell_weak_profit_guard_pct == pytest.approx(0.35)
 
+    assert strategy.market_data.record_ticks_in_paper is True
     assert strategy.market_data.compress_recordings is True
     assert strategy.market_data.recording_retention_days == 30
     assert strategy.market_data.max_1m_candles == 120
