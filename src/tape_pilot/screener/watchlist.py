@@ -67,11 +67,37 @@ class WatchlistManager:
         return self._using_fallback
 
     @property
+    def active_condition_names(self) -> list[str]:
+        """Return sorted names of currently registered real-time conditions."""
+        if self._condition_screener is None:
+            return []
+        return sorted(self._condition_screener.registered_conditions)
+
+    @property
+    def has_active_conditions(self) -> bool:
+        """Return True when at least one real-time condition is currently registered."""
+        return bool(
+            self._condition_screener is not None
+            and self._condition_screener.has_active_conditions
+        )
+
+    @property
     def held_symbols(self) -> set[str]:
         combined = set(self._held_symbols)
         if self._held_symbols_provider is not None:
             combined.update(normalize_symbol(s) for s in self._held_symbols_provider() if s.strip())
         return combined
+
+    def reset_daily(self) -> None:
+        """Reset intraday reentry counts and prune inactive non-held metadata on KST rollover."""
+        protected = self.held_symbols
+        active_set = set(self._active_watchlist)
+        new_meta: dict[str, WatchlistMetadata] = {}
+        for sym, meta in self._metadata.items():
+            if sym in protected or sym in active_set or meta.is_active_in_source:
+                meta.reentry_count = 0
+                new_meta[sym] = meta
+        self._metadata = new_meta
 
     def set_held_symbols(self, symbols: Iterable[str]) -> None:
         """Replace the set of currently held position symbols protected from eviction."""
@@ -97,7 +123,7 @@ class WatchlistManager:
         )
 
         chosen: WatchlistMetadata | None
-        if meta is not None and meta.detection_source == "fallback":
+        if self._using_fallback and meta is not None and meta.detection_source == "fallback":
             # Never mask an active fallback symbol with stale inactive condition metadata
             chosen = meta
         elif cond_meta is not None and (
@@ -134,9 +160,11 @@ class WatchlistManager:
                 if self._condition_screener is not None
                 else []
             )
-            # Only trigger fallback during realtime updates if an explicit condition error occurred
+            # Only trigger fallback during realtime updates when no conditions are active and an error occurred
             allow_fallback = bool(
-                self._condition_screener is not None and self._condition_screener.last_error
+                self._condition_screener is not None
+                and self._condition_screener.last_error
+                and not self._condition_screener.has_active_conditions
             )
             await self.reconcile(candidates, allow_fallback=allow_fallback)
 
@@ -144,13 +172,15 @@ class WatchlistManager:
         """Refresh active providers according to `screener.mode` and sync WS subscriptions."""
         candidates: list[WatchlistCandidate] = []
         source_failed = False
+        has_active_conditions = False
 
         if self._config.mode in (ScreenerMode.CONDITION, ScreenerMode.HYBRID):
             if self._condition_screener is None:
                 source_failed = True
             else:
                 cond_ok = await self._condition_screener.sync_active_conditions(now_kst=now_kst)
-                if not cond_ok:
+                has_active_conditions = self._condition_screener.has_active_conditions
+                if not cond_ok and not has_active_conditions:
                     source_failed = True
                 candidates.extend(self._condition_screener.get_candidates())
 
@@ -164,7 +194,16 @@ class WatchlistManager:
                     source_failed = True
                 candidates.extend(ranking_candidates)
 
-        allow_fallback = source_failed or (len(candidates) == 0)
+        if has_active_conditions and not candidates:
+            logger.debug(
+                "Real-time conditions active (%s) with empty candidate pool; "
+                "waiting for live matches without activating fallback_watchlist",
+                self.active_condition_names,
+            )
+
+        allow_fallback = (not has_active_conditions) and (
+            source_failed or (len(candidates) == 0)
+        )
         return await self.reconcile(candidates, allow_fallback=allow_fallback)
 
     async def reconcile(
@@ -227,8 +266,8 @@ class WatchlistManager:
                     target_symbols.append(cand.symbol)
                     target_set.add(cand.symbol)
 
-            # 3. Fallback safety net when live candidate pool is empty or errored
-            if not sorted_candidates and allow_fallback:
+            # 3. Fallback safety net ONLY when no real-time conditions are registered and pool failed/empty
+            if not sorted_candidates and allow_fallback and not self.has_active_conditions:
                 self._using_fallback = True
                 logger.warning(
                     "Screener candidate pool empty/failed; activating fallback_watchlist (%s)",
@@ -259,6 +298,13 @@ class WatchlistManager:
                         )
             else:
                 self._using_fallback = False
+                stale_fallback_syms = [
+                    sym
+                    for sym, meta in self._metadata.items()
+                    if meta.detection_source == "fallback" and sym not in target_set
+                ]
+                for sym in stale_fallback_syms:
+                    self._metadata.pop(sym, None)
 
             # Mark symbols no longer in candidate pool as inactive in source
             active_cand_set = set(dedup.keys())

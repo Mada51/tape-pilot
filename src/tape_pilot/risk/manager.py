@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
 
 from pydantic import BaseModel
 
@@ -46,10 +46,40 @@ class RiskManager:
 
     def __init__(self, strategy: StrategyConfig) -> None:
         self._strategy = strategy
+        self._active_trade_date: date | None = None
+        self._circuit_breaker_tripped: bool = False
 
     @property
     def strategy(self) -> StrategyConfig:
         return self._strategy
+
+    @property
+    def active_trade_date(self) -> date | None:
+        return self._active_trade_date
+
+    @property
+    def circuit_breaker_tripped(self) -> bool:
+        return self._circuit_breaker_tripped
+
+    def reset_daily(self, *, trade_date: date | None = None) -> None:
+        """Reset intraday circuit-breaker state for a new KST trade date."""
+        self._circuit_breaker_tripped = False
+        self._active_trade_date = trade_date
+
+    def ensure_trade_date(self, current_kst_date: date) -> bool:
+        """Reset circuit-breaker tracking when the KST calendar date advances."""
+        if self._active_trade_date is None:
+            self._active_trade_date = current_kst_date
+            return False
+        if current_kst_date != self._active_trade_date:
+            logger.info(
+                "RiskManager KST date rollover: %s -> %s (resetting circuit breaker state)",
+                self._active_trade_date.isoformat(),
+                current_kst_date.isoformat(),
+            )
+            self.reset_daily(trade_date=current_kst_date)
+            return True
+        return False
 
     def clamp_take_profit_pct(self, proposed_pct: float | None) -> float:
         risk = self._strategy.risk
@@ -78,10 +108,13 @@ class RiskManager:
     ) -> tuple[bool, float]:
         """Return `(is_tripped, daily_pnl_pct)` against `risk.daily_max_loss_pct`."""
         if total_equity_krw <= 0:
+            self._circuit_breaker_tripped = False
             return False, 0.0
         total_pnl = daily_realized_pnl_krw + daily_unrealized_pnl_krw
         pnl_pct = (total_pnl / total_equity_krw) * 100.0
-        return pnl_pct <= self._strategy.risk.daily_max_loss_pct, round(pnl_pct, 3)
+        tripped = pnl_pct <= self._strategy.risk.daily_max_loss_pct
+        self._circuit_breaker_tripped = tripped
+        return tripped, round(pnl_pct, 3)
 
     def is_eod_force_close_time(self, now_kst: time | None = None) -> bool:
         """Return True at or after KRX EOD force-close cutoff (default 15:18)."""
@@ -107,6 +140,9 @@ class RiskManager:
         decision_id: int | None = None,
     ) -> RiskCheckResult:
         """Validate an LLMDecision and return either a reject reason or a risk-approved OrderIntent."""
+        if now is not None:
+            ref_utc = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+            self.ensure_trade_date(ref_utc.astimezone(_KST).date())
         if decision.action == ActionType.HOLD:
             return RiskCheckResult(approved=False, reject_reason="action_hold")
 

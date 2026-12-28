@@ -291,6 +291,7 @@ class TradingOrchestrator:
         ws_connect_fn: Callable[..., Any] | None = None,
         trade_http_client: httpx.AsyncClient | None = None,
         trade_ws_connect_fn: Callable[..., Any] | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._settings = settings
         self._strategy = strategy
@@ -320,6 +321,7 @@ class TradingOrchestrator:
         self._trade_ws_connect_fn = (
             trade_ws_connect_fn if trade_ws_connect_fn is not None else ws_connect_fn
         )
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
 
         # Core runtime components (initialized in setup())
         self._db: Database | None = None
@@ -378,6 +380,7 @@ class TradingOrchestrator:
         self._events_processed = 0
         self._current_event_ts: datetime | None = None
         self._replay_trade_date: date | None = None
+        self._active_trade_date: date | None = None
         self._last_highest_persisted: dict[str, float] = {}
         self._block_counts: dict[str, Counter[str]] = {}
         self._last_blocked_persisted_at: dict[tuple[str, str], datetime] = {}
@@ -446,6 +449,10 @@ class TradingOrchestrator:
     @property
     def risk_manager(self) -> RiskManager:
         return self._risk_manager
+
+    @property
+    def trigger_engine(self) -> TriggerEngine:
+        return self._trigger_engine
 
     @property
     def rate_limiter(self) -> PriorityTokenBucketLimiter | None:
@@ -531,15 +538,36 @@ class TradingOrchestrator:
         """Signal the orchestrator loop to stop gracefully."""
         self._stop_event.set()
 
+    @staticmethod
+    def _to_kst_date(ts: datetime) -> date:
+        utc_ts = ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+        return utc_ts.astimezone(_KST).date()
+
     def _now_utc(self) -> datetime:
         if self._settings.bot_mode == BotMode.REPLAY and self._current_event_ts is not None:
             return self._current_event_ts
-        return datetime.now(UTC)
+        now = self._clock()
+        return now if now.tzinfo is not None else now.replace(tzinfo=UTC)
 
-    def _now_kst_time(self) -> time:
-        if self._settings.bot_mode == BotMode.REPLAY and self._current_event_ts is not None:
-            return self._current_event_ts.astimezone(_KST).time()
-        return datetime.now(_KST).time()
+    def _now_kst_datetime(self, ref_utc: datetime | None = None) -> datetime:
+        base = ref_utc if ref_utc is not None else self._now_utc()
+        utc_base = base if base.tzinfo is not None else base.replace(tzinfo=UTC)
+        return utc_base.astimezone(_KST)
+
+    def _now_kst_date(self, ref_utc: datetime | None = None) -> date:
+        return self._now_kst_datetime(ref_utc).date()
+
+    def _now_kst_time(self, ref_utc: datetime | None = None) -> time:
+        return self._now_kst_datetime(ref_utc).time()
+
+    def _effective_summary_trade_date(self, ref_utc: datetime | None = None) -> str | None:
+        if self._settings.bot_mode == BotMode.REPLAY:
+            return (
+                self._replay_trade_date.strftime("%Y-%m-%d")
+                if self._replay_trade_date is not None
+                else None
+            )
+        return self._now_kst_date(ref_utc).strftime("%Y-%m-%d")
 
     # --- Manual Dashboard Controls ---
 
@@ -594,7 +622,9 @@ class TradingOrchestrator:
         """Export daily trade journal CSV immediately and return path + row count."""
         assert self._repo is not None
         trade_date: date | None = (
-            self._replay_trade_date if self._settings.bot_mode == BotMode.REPLAY else None
+            self._replay_trade_date
+            if self._settings.bot_mode == BotMode.REPLAY
+            else self._now_kst_date()
         )
         csv_path = await export_daily_journal_csv(
             self._repo,
@@ -891,9 +921,6 @@ class TradingOrchestrator:
 
             # 5. Startup broker reconciliation & external WS login (paper/live)
             if mode in (BotMode.PAPER, BotMode.LIVE) and connect_external:
-                daily_summary = await self._repo.get_daily_summary()
-                if daily_summary.trade_count > 0:
-                    self._trigger_engine.set_daily_entry_count(daily_summary.trade_count)
                 summary, existing_positions = await self._broker.reconcile_on_startup()
                 self._account_summary = summary
                 holdings_val = sum(
@@ -904,10 +931,13 @@ class TradingOrchestrator:
                 )
                 for sym, pos in existing_positions.items():
                     self._watchlist.mark_held(sym)
-                    self._trigger_engine.record_position_opened(sym, opened_at=pos.opened_at)
+                    self._trigger_engine.reset_position_timers(sym)
                     if pos.position_id is None:
                         pos.position_id = await self._repo.open_position(pos)
                     self._last_highest_persisted[sym] = pos.highest_price
+
+                # Restore ONLY today's KST counters, per-symbol exits, and realized PnL (never prior days)
+                await self._restore_daily_state_from_db()
 
                 # Login data WS (for 0B/0D/CNSR) and trade WS (if distinct, for 00/04)
                 assert self._data_ws_client is not None
@@ -918,10 +948,13 @@ class TradingOrchestrator:
                         await self._trade_ws_client.start()
                         await self._trade_ws_client.wait_connected(timeout=15.0)
                     await self._trade_ws_client.enable_account_streams()
-                await self._watchlist.refresh()
+                await self._watchlist.refresh(now_kst=self._now_kst_time())
                 await self._poll_multifactor_context(now=self._now_utc(), force=True)
                 self._last_screener_refresh_mono = asyncio.get_running_loop().time()
                 self._last_account_sync_mono = self._last_screener_refresh_mono
+            elif mode in (BotMode.PAPER, BotMode.LIVE):
+                # Restore KST-today state even when connect_external=False (e.g. smoke/bootstrap tests)
+                await self._restore_daily_state_from_db()
 
             # 6. Build FastAPI dashboard app (skipped in fast_eval mode)
             if not self._fast_eval:
@@ -953,6 +986,75 @@ class TradingOrchestrator:
             # Close any already-opened DB (aiosqlite worker thread) / clients immediately so exit cannot hang
             await self.shutdown(export_csv=False, collect_report=False)
             raise
+
+    async def _restore_daily_state_from_db(
+        self,
+        *,
+        ref_utc: datetime | None = None,
+    ) -> DailySummary:
+        """Restore today's KST (`Asia/Seoul`) trade counters, exit history, and realized PnL."""
+        assert self._repo is not None
+        today_kst = self._now_kst_date(ref_utc)
+        today_kst_str = today_kst.strftime("%Y-%m-%d")
+        self._active_trade_date = today_kst
+        self._trigger_engine.reset_daily(trade_date=today_kst)
+        self._risk_manager.reset_daily(trade_date=today_kst)
+
+        daily_summary = await self._repo.get_daily_summary(trade_date=today_kst_str)
+        daily_entries = await self._repo.count_daily_entries(trade_date=today_kst_str)
+        symbol_exits = await self._repo.get_daily_symbol_exit_stats(trade_date=today_kst_str)
+
+        restored_entries = max(daily_summary.trade_count, daily_entries)
+        self._trigger_engine.set_daily_entry_count(
+            restored_entries,
+            trade_date=today_kst,
+            force=True,
+        )
+        self._trigger_engine.restore_symbol_exit_stats(symbol_exits)
+        if isinstance(self._broker, (KiwoomBroker, ReplayPaperBroker)):
+            self._broker.set_daily_realized_pnl(daily_summary.total_realized_pnl_krw)
+        logger.info(
+            "Restored KST daily state for %s: entries=%d, closed_trades=%d, realized_pnl=%.0f KRW",
+            today_kst_str,
+            restored_entries,
+            daily_summary.trade_count,
+            daily_summary.total_realized_pnl_krw,
+        )
+        return daily_summary
+
+    async def _maybe_rollover_daily_state(self, *, now_utc: datetime | None = None) -> bool:
+        """Reset daily counters, PnL, and circuit-breaker state when KST calendar date advances."""
+        if self._settings.bot_mode not in (BotMode.PAPER, BotMode.LIVE):
+            return False
+        current_kst_date = self._now_kst_date(now_utc)
+        if self._active_trade_date is None:
+            self._active_trade_date = current_kst_date
+            self._trigger_engine.ensure_trade_date(current_kst_date)
+            self._risk_manager.ensure_trade_date(current_kst_date)
+            return False
+        if current_kst_date == self._active_trade_date:
+            return False
+
+        prev_date = self._active_trade_date
+        self._active_trade_date = current_kst_date
+        self._trigger_engine.reset_daily(trade_date=current_kst_date)
+        self._risk_manager.reset_daily(trade_date=current_kst_date)
+        if isinstance(self._broker, (KiwoomBroker, ReplayPaperBroker)):
+            self._broker.reset_daily_pnl()
+        self._eod_close_done = False
+        self._block_counts.clear()
+        self._last_blocked_persisted_at.clear()
+        if self._condition_screener is not None:
+            self._condition_screener.reset_daily()
+        if self._watchlist is not None:
+            self._watchlist.reset_daily()
+        self._initial_equity_krw = max(1, self._current_total_equity_krw())
+        logger.info(
+            "KST daily rollover complete: %s -> %s (counters, reentry, realized PnL, circuit breaker reset)",
+            prev_date.isoformat(),
+            current_kst_date.isoformat(),
+        )
+        return True
 
     async def _start_dashboard_server(self) -> None:
         if not self._enable_dashboard or self._dashboard_app is None:
@@ -1052,7 +1154,9 @@ class TradingOrchestrator:
             should_export_csv = export_csv and not self._fast_eval
             if collect_report or should_export_csv:
                 trade_date: date | None = (
-                    self._replay_trade_date if self._settings.bot_mode == BotMode.REPLAY else None
+                    self._replay_trade_date
+                    if self._settings.bot_mode == BotMode.REPLAY
+                    else self._now_kst_date()
                 )
                 if should_export_csv:
                     try:
@@ -1183,7 +1287,7 @@ class TradingOrchestrator:
         if snapshot.updated_at is not None:
             self._current_event_ts = snapshot.updated_at
             if self._settings.bot_mode == BotMode.REPLAY:
-                self._replay_trade_date = snapshot.updated_at.date()
+                self._replay_trade_date = self._to_kst_date(snapshot.updated_at)
         self._events_processed += 1
         if self._regime_tracker is not None:
             self._regime_tracker.ingest_snapshot(snapshot)
@@ -1193,7 +1297,7 @@ class TradingOrchestrator:
         if snapshot.updated_at is not None:
             self._current_event_ts = snapshot.updated_at
             if self._settings.bot_mode == BotMode.REPLAY:
-                self._replay_trade_date = snapshot.updated_at.date()
+                self._replay_trade_date = self._to_kst_date(snapshot.updated_at)
         self._events_processed += 1
         if self._supply_cache is not None:
             self._supply_cache.ingest_snapshot(snapshot)
@@ -1203,7 +1307,7 @@ class TradingOrchestrator:
         assert self._condition_screener is not None
         self._current_event_ts = event.timestamp
         if self._settings.bot_mode == BotMode.REPLAY:
-            self._replay_trade_date = event.timestamp.date()
+            self._replay_trade_date = self._to_kst_date(event.timestamp)
         self._events_processed += 1
 
         await self._condition_screener.handle_condition_event(event)
@@ -1215,7 +1319,7 @@ class TradingOrchestrator:
         assert self._market_data is not None
         self._current_event_ts = orderbook.timestamp
         if self._settings.bot_mode == BotMode.REPLAY:
-            self._replay_trade_date = orderbook.timestamp.date()
+            self._replay_trade_date = self._to_kst_date(orderbook.timestamp)
         self._events_processed += 1
 
         self._market_data.on_orderbook(orderbook)
@@ -1227,7 +1331,9 @@ class TradingOrchestrator:
         assert self._market_data is not None
         self._current_event_ts = tick.timestamp
         if self._settings.bot_mode == BotMode.REPLAY:
-            self._replay_trade_date = tick.timestamp.date()
+            self._replay_trade_date = self._to_kst_date(tick.timestamp)
+        else:
+            await self._maybe_rollover_daily_state(now_utc=tick.timestamp)
         self._events_processed += 1
 
         # Ensure symbol is registered if ticks arrive for a fallback/external symbol
@@ -1339,6 +1445,8 @@ class TradingOrchestrator:
     ) -> None:
         assert self._agent is not None
         assert self._repo is not None
+        if self._settings.bot_mode in (BotMode.PAPER, BotMode.LIVE):
+            await self._maybe_rollover_daily_state(now_utc=now)
         sym = normalize_symbol(snapshot.symbol)
 
         if sym in self._in_flight_llm_symbols:
@@ -1589,7 +1697,8 @@ class TradingOrchestrator:
     ) -> None:
         """Execute a single 1-second housekeeping cycle (callable directly in unit/integration tests)."""
         ref_utc = now_utc or self._now_utc()
-        ref_kst = now_kst or self._now_kst_time()
+        await self._maybe_rollover_daily_state(now_utc=ref_utc)
+        ref_kst = now_kst or self._now_kst_time(ref_utc)
 
         # 1. Unfilled LIMIT timeout check (backup sweep for paper/live & replay)
         await self._cancel_expired_limit_orders(now=ref_utc)
@@ -1788,11 +1897,17 @@ class TradingOrchestrator:
             total_equity_krw=max(1, self._initial_equity_krw),
         )
 
-        active_conditions: list[str] = []
+        active_conditions_set: set[str] = set()
         if self._data_ws_client is not None:
-            active_conditions = sorted(self._data_ws_client.active_condition_names)
+            active_conditions_set.update(self._data_ws_client.active_condition_names)
+        if self._condition_screener is not None:
+            active_conditions_set.update(self._condition_screener.registered_conditions)
+        if active_conditions_set:
+            active_conditions = sorted(active_conditions_set)
         elif self._settings.bot_mode == BotMode.REPLAY:
             active_conditions = [rule.name for rule in self._strategy.screener.conditions]
+        else:
+            active_conditions = []
 
         held_set = self._position_monitor.held_symbols
         watchlist_rows: list[dict[str, Any]] = []
@@ -1899,11 +2014,7 @@ class TradingOrchestrator:
 
         summary_patch: dict[str, Any] | None = None
         if self._repo is not None and not self._is_closed:
-            summary_date = (
-                self._replay_trade_date.strftime("%Y-%m-%d")
-                if self._settings.bot_mode == BotMode.REPLAY and self._replay_trade_date is not None
-                else None
-            )
+            summary_date = self._effective_summary_trade_date(now_ts)
             daily = await self._repo.get_daily_summary(trade_date=summary_date)
             summary_patch = {
                 "trade_count": daily.trade_count,
@@ -1946,7 +2057,7 @@ class TradingOrchestrator:
                 "ws_trade_connected": ws_trade_connected,
                 "dual_client_active": dual_client_active,
                 "active_conditions": active_conditions,
-                "using_fallback": self._watchlist.using_fallback,
+                "using_fallback": bool(self._watchlist.using_fallback and not active_conditions),
                 "new_buys_paused": self._new_buys_paused,
                 "available_cash_krw": cash,
                 "total_equity_krw": equity,

@@ -122,6 +122,14 @@ class KiwoomBroker(BaseBroker):
     def daily_realized_pnl_krw(self) -> float:
         return self._daily_realized_pnl_krw
 
+    def set_daily_realized_pnl(self, realized_pnl_krw: float) -> None:
+        """Restore today's KST cumulative realized PnL (e.g. from SQLite on mid-day restart)."""
+        self._daily_realized_pnl_krw = round(float(realized_pnl_krw), 2)
+
+    def reset_daily_pnl(self) -> None:
+        """Reset intraday realized PnL counter at KST midnight rollover."""
+        self._daily_realized_pnl_krw = 0.0
+
     @property
     def last_account_summary(self) -> AccountSummary:
         return self._last_account_summary

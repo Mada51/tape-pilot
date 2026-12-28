@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
 
 from tape_pilot.config import StrategyConfig
 from tape_pilot.models.decision import TriggerEvent, TriggerType
@@ -59,19 +59,87 @@ class TriggerEngine:
         self._states: dict[str, _SymbolTriggerState] = {}
         self._trade_history: dict[str, _SymbolTradeHistory] = {}
         self._daily_entry_count: int = 0
+        self._active_trade_date: date | None = None
 
     @property
     def strategy(self) -> StrategyConfig:
         return self._strategy
 
     @property
+    def active_trade_date(self) -> date | None:
+        """Return the KST trade date currently tracked by intraday counters."""
+        return self._active_trade_date
+
+    @property
     def daily_entry_count(self) -> int:
         """Return total intraday position entries opened across all symbols."""
         return self._daily_entry_count
 
-    def set_daily_entry_count(self, count: int) -> None:
+    def reset_daily(self, *, trade_date: date | None = None) -> None:
+        """Reset all intraday entry counts, reentry histories, and cooldown timers."""
+        self._daily_entry_count = 0
+        self._trade_history.clear()
+        for st in self._states.values():
+            st.first_entry_evaluated = False
+            st.last_entry_trigger_at = None
+            st.last_position_review_at = None
+            st.last_urgent_review_at = None
+        self._active_trade_date = trade_date
+
+    def ensure_trade_date(self, current_kst_date: date) -> bool:
+        """Roll over intraday counters when the KST calendar date advances.
+
+        Returns True if a reset occurred, False if unchanged or initialized for the first time.
+        """
+        if self._active_trade_date is None:
+            self._active_trade_date = current_kst_date
+            return False
+        if current_kst_date != self._active_trade_date:
+            logger.info(
+                "TriggerEngine KST date rollover: %s -> %s (resetting daily counters)",
+                self._active_trade_date.isoformat(),
+                current_kst_date.isoformat(),
+            )
+            self.reset_daily(trade_date=current_kst_date)
+            return True
+        return False
+
+    def set_daily_entry_count(
+        self,
+        count: int,
+        *,
+        trade_date: date | None = None,
+        force: bool = False,
+    ) -> None:
         """Initialize or restore intraday entry count (e.g. from SQLite on mid-day restart)."""
-        self._daily_entry_count = max(self._daily_entry_count, max(0, int(count)))
+        if trade_date is not None:
+            if self._active_trade_date is not None and trade_date != self._active_trade_date:
+                self.reset_daily(trade_date=trade_date)
+            else:
+                self._active_trade_date = trade_date
+        normalized = max(0, int(count))
+        if force:
+            self._daily_entry_count = normalized
+        else:
+            self._daily_entry_count = max(self._daily_entry_count, normalized)
+
+    def restore_symbol_exit_stats(
+        self,
+        stats: dict[str, tuple[int, datetime | None]],
+    ) -> None:
+        """Restore same-KST-day per-symbol exit counts and last exit timestamps from SQLite."""
+        for sym, (exit_cnt, last_exit_at) in stats.items():
+            norm = normalize_symbol(sym)
+            if not norm:
+                continue
+            cnt = max(0, int(exit_cnt))
+            if cnt == 0 and last_exit_at is None:
+                continue
+            self._trade_history[norm] = _SymbolTradeHistory(
+                entry_count=cnt,
+                exit_count=cnt,
+                last_exit_at=last_exit_at,
+            )
 
     def register_symbol(self, symbol: str, *, subscribed_at: datetime | None = None) -> None:
         """Record when a symbol's 0B/0D subscription started for 5s warmup tracking."""
@@ -98,7 +166,9 @@ class TriggerEngine:
         opened_at: datetime | None = None,
     ) -> int:
         """Record a completed position entry and return the symbol's current intraday reentry count."""
-        del opened_at
+        if opened_at is not None:
+            ts_utc = opened_at if opened_at.tzinfo is not None else opened_at.replace(tzinfo=UTC)
+            self.ensure_trade_date(ts_utc.astimezone(_KST).date())
         norm = normalize_symbol(symbol)
         hist = self._trade_history.setdefault(norm, _SymbolTradeHistory())
         hist.entry_count += 1
@@ -113,10 +183,14 @@ class TriggerEngine:
         closed_at: datetime | None = None,
     ) -> int:
         """Record any position exit to enforce post_exit_cooldown_sec and max_reentries_per_symbol."""
+        ts = closed_at or datetime.now(UTC)
+        ts_utc = ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+        if closed_at is not None:
+            self.ensure_trade_date(ts_utc.astimezone(_KST).date())
         norm = normalize_symbol(symbol)
         hist = self._trade_history.setdefault(norm, _SymbolTradeHistory())
         hist.exit_count += 1
-        hist.last_exit_at = closed_at or datetime.now(UTC)
+        hist.last_exit_at = ts_utc
         self.reset_position_timers(norm)
         return hist.exit_count
 
@@ -155,7 +229,9 @@ class TriggerEngine:
         """Evaluate whether a symbol snapshot should invoke the Stage-2 LLM."""
         ref = now or snapshot.timestamp or datetime.now(UTC)
         ref_utc = ref if ref.tzinfo is not None else ref.replace(tzinfo=UTC)
-        ref_kst = now_kst or ref_utc.astimezone(_KST).time()
+        ref_kst_dt = ref_utc.astimezone(_KST)
+        self.ensure_trade_date(ref_kst_dt.date())
+        ref_kst = now_kst or ref_kst_dt.time()
         state = self._get_or_init_state(snapshot, ref_utc)
 
         prev_bid_3 = state.prev_bid_total_3

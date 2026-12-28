@@ -271,12 +271,15 @@
     }
 
     const conds = Array.isArray(status.active_conditions) ? status.active_conditions : [];
-    if (status.using_fallback) {
+    if (conds.length > 0) {
+      el.activeConditions.textContent = `조건식: ${conds.length}종 감시중 (${conds.join(", ")})`;
+      el.activeConditions.className = "meta-chip ok";
+    } else if (status.using_fallback) {
       el.activeConditions.textContent = "조건식: FALLBACK 감시";
       el.activeConditions.className = "meta-chip warn";
     } else {
-      el.activeConditions.textContent = `조건식: ${conds.length ? conds.join(", ") : "없음"}`;
-      el.activeConditions.className = conds.length ? "meta-chip ok" : "meta-chip";
+      el.activeConditions.textContent = "조건식: 없음";
+      el.activeConditions.className = "meta-chip";
     }
 
     el.llmInfo.textContent = `LLM: ${status.llm_provider || "-"} (${status.llm_model || "-"})`;
