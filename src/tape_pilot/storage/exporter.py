@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from tape_pilot.storage.repository import TradeRepository
+
+_KST = timezone(timedelta(hours=9))
 
 JOURNAL_CSV_COLUMNS: tuple[str, ...] = (
     "position_id",
@@ -31,9 +33,9 @@ JOURNAL_CSV_COLUMNS: tuple[str, ...] = (
 
 
 def _normalize_date_strings(trade_date: str | date | None) -> tuple[str, str]:
-    """Return `(iso_yyyy_mm_dd, compact_yyyymmdd)` for query filtering & filename."""
+    """Return `(iso_yyyy_mm_dd, compact_yyyymmdd)` for query filtering & filename (KST default)."""
     if trade_date is None:
-        today = datetime.now(UTC).date()
+        today = datetime.now(_KST).date()
         return today.strftime("%Y-%m-%d"), today.strftime("%Y%m%d")
     if isinstance(trade_date, date):
         return trade_date.strftime("%Y-%m-%d"), trade_date.strftime("%Y%m%d")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -12,6 +12,8 @@ from tape_pilot.llm_agent.client import LLMResult
 from tape_pilot.models.order import FillEvent, OrderRecord, Position
 from tape_pilot.models.symbol import normalize_symbol
 from tape_pilot.storage.database import Database
+
+_KST = timezone(timedelta(hours=9))
 
 
 class SourcePnLSummary(BaseModel):
@@ -41,13 +43,36 @@ class DailySummary(BaseModel):
     pnl_by_source: dict[str, SourcePnLSummary] = Field(default_factory=dict)
 
 
-def _date_like_param(trade_date: str | None) -> str:
-    if not trade_date:
-        return "%"
+def _normalize_trade_date(trade_date: str | date | None) -> str | None:
+    """Normalize a KST trade date (`date`, `YYYYMMDD`, or `YYYY-MM-DD`) to `YYYY-MM-DD`."""
+    if trade_date is None:
+        return None
+    if isinstance(trade_date, date):
+        return trade_date.strftime("%Y-%m-%d")
     cleaned = trade_date.strip()
+    if not cleaned:
+        return None
     if len(cleaned) == 8 and cleaned.isdigit():
-        cleaned = f"{cleaned[:4]}-{cleaned[4:6]}-{cleaned[6:8]}"
-    return f"{cleaned}%"
+        return f"{cleaned[:4]}-{cleaned[4:6]}-{cleaned[6:8]}"
+    return date.fromisoformat(cleaned).strftime("%Y-%m-%d")
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string (supporting trailing `Z` and naive UTC) into UTC."""
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 class TradeRepository:
@@ -174,22 +199,34 @@ class TradeRepository:
     async def get_blocked_signals(
         self,
         *,
-        trade_date: str | None = None,
+        trade_date: str | date | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
         """Query sampled Stage-1 blocked entry signals for post-market AI analysis."""
-        like = _date_like_param(trade_date)
-        cursor = await self._db.connection.execute(
-            """
-            SELECT id, created_at, mode, symbol, detection_source, block_key, block_reason,
-                   last_price, vwap_gap_pct, buy_ratio_10s, exec_strength_10s, context_json
-            FROM blocked_signals
-            WHERE created_at LIKE ?
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (like, int(limit)),
-        )
+        norm_date = _normalize_trade_date(trade_date)
+        if norm_date is not None:
+            cursor = await self._db.connection.execute(
+                """
+                SELECT id, created_at, mode, symbol, detection_source, block_key, block_reason,
+                       last_price, vwap_gap_pct, buy_ratio_10s, exec_strength_10s, context_json
+                FROM blocked_signals
+                WHERE date(datetime(created_at, '+9 hours')) = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (norm_date, int(limit)),
+            )
+        else:
+            cursor = await self._db.connection.execute(
+                """
+                SELECT id, created_at, mode, symbol, detection_source, block_key, block_reason,
+                       last_price, vwap_gap_pct, buy_ratio_10s, exec_strength_10s, context_json
+                FROM blocked_signals
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            )
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
 
@@ -416,25 +453,91 @@ class TradeRepository:
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
 
-    async def get_daily_summary(self, *, trade_date: str | None = None) -> DailySummary:
-        """Compute trade count, win rate, avg slippage, avg LLM latency, and PnL by detection_source."""
-        like = _date_like_param(trade_date)
+    async def count_daily_entries(self, *, trade_date: str | date) -> int:
+        """Count positions opened on the given KST (`+9 hours`) trade date."""
+        norm_date = _normalize_trade_date(trade_date)
+        if norm_date is None:
+            return 0
+        cursor = await self._db.connection.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM positions
+            WHERE date(datetime(opened_at, '+9 hours')) = ?
+            """,
+            (norm_date,),
+        )
+        row = await cursor.fetchone()
+        return int(row["cnt"] or 0) if row is not None else 0
+
+    async def get_daily_symbol_exit_stats(
+        self,
+        *,
+        trade_date: str | date,
+    ) -> dict[str, tuple[int, datetime | None]]:
+        """Return `{symbol: (exit_count, last_closed_utc)}` for KST trade date restarts."""
+        norm_date = _normalize_trade_date(trade_date)
+        if norm_date is None:
+            return {}
+        cursor = await self._db.connection.execute(
+            """
+            SELECT symbol,
+                   COUNT(*) AS exit_cnt,
+                   MAX(COALESCE(closed_at, opened_at)) AS last_closed
+            FROM positions
+            WHERE status = 'CLOSED'
+              AND date(datetime(COALESCE(closed_at, opened_at), '+9 hours')) = ?
+            GROUP BY symbol
+            """,
+            (norm_date,),
+        )
+        rows = await cursor.fetchall()
+        stats: dict[str, tuple[int, datetime | None]] = {}
+        for row in rows:
+            sym = normalize_symbol(str(row["symbol"] or ""))
+            if not sym:
+                continue
+            exit_cnt = int(row["exit_cnt"] or 0)
+            last_closed = _parse_iso_utc(row["last_closed"])
+            stats[sym] = (exit_cnt, last_closed)
+        return stats
+
+    async def get_daily_summary(self, *, trade_date: str | date | None = None) -> DailySummary:
+        """Compute trade count, win rate, avg slippage, avg LLM latency, and PnL by detection_source.
+
+        When `trade_date` is supplied, timestamps are converted to KST (`+9 hours`) before matching.
+        """
+        norm_date = _normalize_trade_date(trade_date)
         conn = self._db.connection
 
         # 1. Closed positions summary & per-source PnL
-        pos_cur = await conn.execute(
-            """
-            SELECT detection_source,
-                   COUNT(*) AS trade_cnt,
-                   SUM(CASE WHEN COALESCE(realized_pnl_krw, 0) > 0 THEN 1 ELSE 0 END) AS wins,
-                   SUM(CASE WHEN COALESCE(realized_pnl_krw, 0) <= 0 THEN 1 ELSE 0 END) AS losses,
-                   COALESCE(SUM(realized_pnl_krw), 0.0) AS total_pnl
-            FROM positions
-            WHERE status = 'CLOSED' AND COALESCE(closed_at, opened_at) LIKE ?
-            GROUP BY detection_source
-            """,
-            (like,),
-        )
+        if norm_date is not None:
+            pos_cur = await conn.execute(
+                """
+                SELECT detection_source,
+                       COUNT(*) AS trade_cnt,
+                       SUM(CASE WHEN COALESCE(realized_pnl_krw, 0) > 0 THEN 1 ELSE 0 END) AS wins,
+                       SUM(CASE WHEN COALESCE(realized_pnl_krw, 0) <= 0 THEN 1 ELSE 0 END) AS losses,
+                       COALESCE(SUM(realized_pnl_krw), 0.0) AS total_pnl
+                FROM positions
+                WHERE status = 'CLOSED'
+                  AND date(datetime(COALESCE(closed_at, opened_at), '+9 hours')) = ?
+                GROUP BY detection_source
+                """,
+                (norm_date,),
+            )
+        else:
+            pos_cur = await conn.execute(
+                """
+                SELECT detection_source,
+                       COUNT(*) AS trade_cnt,
+                       SUM(CASE WHEN COALESCE(realized_pnl_krw, 0) > 0 THEN 1 ELSE 0 END) AS wins,
+                       SUM(CASE WHEN COALESCE(realized_pnl_krw, 0) <= 0 THEN 1 ELSE 0 END) AS losses,
+                       COALESCE(SUM(realized_pnl_krw), 0.0) AS total_pnl
+                FROM positions
+                WHERE status = 'CLOSED'
+                GROUP BY detection_source
+                """
+            )
         pos_rows = await pos_cur.fetchall()
 
         total_trades = 0
@@ -463,24 +566,43 @@ class TradeRepository:
             )
 
         # 2. Average execution slippage (bps)
-        fill_cur = await conn.execute(
-            "SELECT COALESCE(AVG(slippage_bps), 0.0) AS avg_slip FROM fills WHERE filled_at LIKE ?",
-            (like,),
-        )
+        if norm_date is not None:
+            fill_cur = await conn.execute(
+                """
+                SELECT COALESCE(AVG(slippage_bps), 0.0) AS avg_slip
+                FROM fills
+                WHERE date(datetime(filled_at, '+9 hours')) = ?
+                """,
+                (norm_date,),
+            )
+        else:
+            fill_cur = await conn.execute(
+                "SELECT COALESCE(AVG(slippage_bps), 0.0) AS avg_slip FROM fills"
+            )
         fill_row = await fill_cur.fetchone()
         avg_slip = float(fill_row["avg_slip"] or 0.0) if fill_row else 0.0
 
         # 3. LLM latency & counts
-        dec_cur = await conn.execute(
-            """
-            SELECT COUNT(*) AS cnt,
-                   COALESCE(SUM(is_fallback), 0) AS fb_cnt,
-                   COALESCE(AVG(latency_ms), 0.0) AS avg_lat
-            FROM llm_decisions
-            WHERE created_at LIKE ?
-            """,
-            (like,),
-        )
+        if norm_date is not None:
+            dec_cur = await conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(is_fallback), 0) AS fb_cnt,
+                       COALESCE(AVG(latency_ms), 0.0) AS avg_lat
+                FROM llm_decisions
+                WHERE date(datetime(created_at, '+9 hours')) = ?
+                """,
+                (norm_date,),
+            )
+        else:
+            dec_cur = await conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(is_fallback), 0) AS fb_cnt,
+                       COALESCE(AVG(latency_ms), 0.0) AS avg_lat
+                FROM llm_decisions
+                """
+            )
         dec_row = await dec_cur.fetchone()
         dec_cnt = int(dec_row["cnt"] or 0) if dec_row else 0
         fb_cnt = int(dec_row["fb_cnt"] or 0) if dec_row else 0
@@ -488,7 +610,7 @@ class TradeRepository:
 
         win_rate = round((total_wins / total_trades) * 100.0, 2) if total_trades > 0 else 0.0
         return DailySummary(
-            trade_date=trade_date,
+            trade_date=norm_date,
             trade_count=total_trades,
             win_count=total_wins,
             loss_count=total_losses,
@@ -501,11 +623,21 @@ class TradeRepository:
             pnl_by_source=pnl_by_source,
         )
 
-    async def get_daily_journal_rows(self, *, trade_date: str | None = None) -> list[dict[str, Any]]:
+    async def get_daily_journal_rows(
+        self,
+        *,
+        trade_date: str | date | None = None,
+    ) -> list[dict[str, Any]]:
         """Query closed position rows joined with fill slippage/costs and entry LLM reason."""
-        like = _date_like_param(trade_date)
+        norm_date = _normalize_trade_date(trade_date)
+        date_clause = (
+            "AND date(datetime(COALESCE(p.closed_at, p.opened_at), '+9 hours')) = ?"
+            if norm_date is not None
+            else ""
+        )
+        params: tuple[Any, ...] = (norm_date,) if norm_date is not None else ()
         cursor = await self._db.connection.execute(
-            """
+            f"""
             SELECT
                 p.id AS position_id,
                 p.symbol,
@@ -566,10 +698,10 @@ class TradeRepository:
                 ) AS entry_reason
             FROM positions p
             WHERE p.status = 'CLOSED'
-              AND COALESCE(p.closed_at, p.opened_at) LIKE ?
+              {date_clause}
             ORDER BY p.closed_at ASC, p.id ASC
             """,
-            (like,),
+            params,
         )
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]

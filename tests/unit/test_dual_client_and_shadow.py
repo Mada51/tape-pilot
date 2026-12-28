@@ -728,11 +728,14 @@ async def test_virtual_shadow_backend_realtime_buy_fill_close_accounting_and_sql
         }
     )
 
+    t0 = datetime(2026, 12, 24, 0, 10, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 24, 0, 11, 0, tzinfo=UTC)
     orch = TradingOrchestrator(
         settings=settings,
         strategy=strategy,
         enable_dashboard=False,
         export_dir=tmp_path / "exports",
+        clock=lambda: t1,
     )
     await orch.setup(connect_external=False)
     try:
@@ -743,7 +746,6 @@ async def test_virtual_shadow_backend_realtime_buy_fill_close_accounting_and_sql
         assert orch.trade_rest_client is None
         assert orch.trade_ws_client is None
 
-        t0 = datetime(2026, 12, 24, 0, 10, 0, tzinfo=UTC)
         # Feed live 0D orderbook (best_bid=70000, best_ask=70100) + 0B tick
         ob_entry = OrderbookSnapshot(
             symbol="005930",
@@ -787,7 +789,6 @@ async def test_virtual_shadow_backend_realtime_buy_fill_close_accounting_and_sql
         assert orch.broker.cash_krw == int(round(10_000_000 - buy_notional - buy_fee))
 
         # Feed higher live 0D orderbook (best_bid=71000, best_ask=71100) and close position
-        t1 = datetime(2026, 12, 24, 0, 11, 0, tzinfo=UTC)
         ob_exit = OrderbookSnapshot(
             symbol="005930",
             bids=[OrderbookLevel(price=71_000, quantity=600)],

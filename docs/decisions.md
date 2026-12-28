@@ -5,6 +5,12 @@
 
 ---
 
+### [2026-12-28] P0/P1 런타임 핫픽스 — KST 당일 카운터/롤오버 및 조건식 활성 시 폴백 억제
+- **변경**: SQLite 일별 집계·복원을 KST(`+9h`) 당일 한정으로 수정하고 자정 롤오버 리셋(`TriggerEngine`/`RiskManager`/브로커/`main.py`) 추가, 실시간 조건식 활성 중 `fallback_watchlist` 발동 억제 및 대시보드 배지(`조건식: N종 감시중`) 수정
+- **근거**: 12/28 정규장 실전에서 전일(12/24) 거래 23건으로 `max_daily_trades_reached(23>=12)` 진입 전면 차단(P0) 및 조건식 3종 가동 중 4분마다 `FALLBACK 감시` 덮어쓰기(P1) 발생
+- **보류/제약**: 12/28~1/4 전략 코드 프리즈 유지 — `config/strategy.yaml` 파라미터 값·시간대 변경 없음(순수 버그 수정만 반영)
+- **재검토 기준**: 12/28~12/29 장중 당일 거래 카운터 `0` 출발, 조건식 활성 구간 `FALLBACK 감시` 오작동 0건 및 KST 자정 리셋 정상 동작 확인
+
 ### [2026-12-27] 운영 런북(`docs/operations.md`) 추가 및 실계좌 조건식 3종 검증 기록
 - **변경**: Tailscale 대시보드 접속, Lightsail SSH/로그 점검, 09:02 자동 스케줄, 키움 `8050` 대응 및 `CNSRLST` 수동 검증 런북([docs/operations.md](operations.md)) 신설, [README.md](../README.md) 1줄 링크 추가
 - **근거**: 실계좌 `CNSRLST` 3종(`TAPE_GAP_NEW_HIGH`, `TAPE_EARLY_BREAK`, `TAPE_PULLBACK_REBREAK`) 검증 완료 이후 일상 운영·장애 대응 절차 표준화

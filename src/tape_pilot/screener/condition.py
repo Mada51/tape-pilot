@@ -79,6 +79,11 @@ class ConditionSearchScreener(ScreenerProvider):
         return set(self._registered_conditions)
 
     @property
+    def has_active_conditions(self) -> bool:
+        """Return True when at least one real-time condition is currently registered."""
+        return len(self._registered_conditions) > 0
+
+    @property
     def last_error(self) -> str | None:
         return self._last_error
 
@@ -90,6 +95,19 @@ class ConditionSearchScreener(ScreenerProvider):
             "realtime_deletes": self._realtime_delete_count,
             "active_symbols": sum(1 for st in self._states.values() if st.active_conditions),
         }
+
+    def reset_daily(self) -> None:
+        """Reset daily condition counters and reentry history on KST midnight rollover."""
+        self._initial_event_count = 0
+        self._realtime_insert_count = 0
+        self._realtime_delete_count = 0
+        remaining: dict[str, _SymbolConditionState] = {}
+        for sym, st in self._states.items():
+            if st.active_conditions:
+                st.reentry_count = 0
+                st.exited_conditions.clear()
+                remaining[sym] = st
+        self._states = remaining
 
     def set_on_change(self, callback: ConditionChangeCallback | None) -> None:
         self._on_change = callback
