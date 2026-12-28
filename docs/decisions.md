@@ -5,6 +5,12 @@
 
 ---
 
+### [2026-12-28] `TAPE_EARLY_BREAK` 가동 시간 연장 (`09:02~10:30` → `09:02~14:45`)
+- **변경**: `config/strategy.yaml` 및 [docs/conditions.md](conditions.md)의 `TAPE_EARLY_BREAK` `active_to`만 `"14:45"`로 변경(`TAPE_GAP_NEW_HIGH` `09:02~09:40`, `TAPE_PULLBACK_REBREAK` `09:50~14:45` 현행 유지)
+- **근거**: 오후장 실전 표본 확보 및 돌파형(`TAPE_EARLY_BREAK`) vs 눌림형(`TAPE_PULLBACK_REBREAK`) 동시간대 A/B 비교 데이터 수집
+- **보류/제약**: 런타임 Python 코드 및 기타 전략 파라미터 변경 없음(기존 프리즈 범위 유지, 11:30~14:00 점심 차단 게이트 그대로 유지)
+- **재검토 기준**: 오후장 누적 후 돌파형·눌림형 조건식별 표본 15건 이상에서 Net 손익·승률·`blocked_signals` 비교
+
 ### [2026-12-28] P0/P1 런타임 핫픽스 — KST 당일 카운터/롤오버 및 조건식 활성 시 폴백 억제
 - **변경**: SQLite 일별 집계·복원을 KST(`+9h`) 당일 한정으로 수정하고 자정 롤오버 리셋(`TriggerEngine`/`RiskManager`/브로커/`main.py`) 추가, 실시간 조건식 활성 중 `fallback_watchlist` 발동 억제 및 대시보드 배지(`조건식: N종 감시중`) 수정
 - **근거**: 12/28 정규장 실전에서 전일(12/24) 거래 23건으로 `max_daily_trades_reached(23>=12)` 진입 전면 차단(P0) 및 조건식 3종 가동 중 4분마다 `FALLBACK 감시` 덮어쓰기(P1) 발생

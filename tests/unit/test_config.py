@@ -117,7 +117,7 @@ def test_load_strategy_yaml_confirmed_defaults() -> None:
     assert strategy.screener.allow_fallback_trading is False
     assert [(c.name, c.start_time, c.end_time, c.priority) for c in strategy.screener.conditions] == [
         ("TAPE_GAP_NEW_HIGH", time(9, 2), time(9, 40), 1),
-        ("TAPE_EARLY_BREAK", time(9, 2), time(10, 30), 2),
+        ("TAPE_EARLY_BREAK", time(9, 2), time(14, 45), 2),
         ("TAPE_PULLBACK_REBREAK", time(9, 50), time(14, 45), 3),
     ]
     assert len(strategy.screener.fallback_watchlist) >= 1
