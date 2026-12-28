@@ -33,7 +33,7 @@ screener:
       priority: 1
     - name: "TAPE_EARLY_BREAK"
       active_from: "09:02"
-      active_to: "10:30"
+      active_to: "14:45"
       priority: 2
     - name: "TAPE_PULLBACK_REBREAK"
       active_from: "09:50"
